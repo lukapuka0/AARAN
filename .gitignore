@@ -1,0 +1,69 @@
+﻿# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.json
+
+# Local Codex and sandbox state
+.codex/
+.codex-*/
+.codex-home/
+.codex_home/
+.sandbox/
+sandbox/
+sandboxes/
+
+# Backups and temporary/editor files
+backups/
+*.bak
+*.backup
+*~
+*.swp
+*.swo
+*.tmp
+
+# Runtime logs and generated state
+*.log
+task_plan.json
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# AARAN Codex authentication and sandbox secrets
+CodexHome/
+**/CodexHome/
+.sandbox-secrets
+.sandbox-secrets/
+**/.sandbox-secrets
+**/.sandbox-secrets/
+credentials/
+**/credentials/
+*.credentials
+*.token
+
+# Root-level backup copy
+/main_backup.py

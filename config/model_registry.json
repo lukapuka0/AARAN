@@ -1,0 +1,124 @@
+{
+  "default_model_id": "ollama-qwen35-9b",
+  "providers": [
+    {
+      "id": "ollama",
+      "adapter": "ollama",
+      "enabled": true,
+      "local": true,
+      "base_url": "http://localhost:11434"
+    },
+    {
+      "id": "openai",
+      "adapter": "openai",
+      "enabled": false,
+      "local": false,
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY"
+    },
+    {
+      "id": "anthropic",
+      "adapter": "anthropic",
+      "enabled": false,
+      "local": false,
+      "base_url": "https://api.anthropic.com",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "configuration": {"api_version": "2023-06-01"}
+    },
+    {
+      "id": "google",
+      "adapter": "google",
+      "enabled": false,
+      "local": false,
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "api_key_env": "GEMINI_API_KEY"
+    }
+  ],
+  "models": [
+    {
+      "id": "ollama-qwen35-9b",
+      "provider": "ollama",
+      "model_name": "qwen3.5:9b",
+      "enabled": true,
+      "available": true,
+      "capabilities": ["chat", "tool_calling", "json_output", "planning", "coding", "reasoning"],
+      "context_limit": null,
+      "input_cost_per_million": 0,
+      "output_cost_per_million": 0,
+      "quality": 4,
+      "speed": 3,
+      "task_types": ["general_chat", "agent_tool_use", "planning", "coding", "review", "research"]
+    },
+    {
+      "id": "ollama-gemma4",
+      "provider": "ollama",
+      "model_name": "gemma4",
+      "enabled": true,
+      "available": true,
+      "capabilities": ["chat", "tool_calling", "json_output", "planning", "coding", "reasoning"],
+      "context_limit": 128000,
+      "input_cost_per_million": 0,
+      "output_cost_per_million": 0,
+      "quality": 4,
+      "speed": 3,
+      "task_types": ["general_chat", "agent_tool_use", "planning", "coding", "review", "research"]
+    },
+    {
+      "id": "ollama-deepseek-r1",
+      "provider": "ollama",
+      "model_name": "deepseek-r1",
+      "enabled": true,
+      "available": true,
+      "capabilities": ["chat", "tool_calling", "json_output", "planning", "coding", "reasoning"],
+      "context_limit": 128000,
+      "input_cost_per_million": 0,
+      "output_cost_per_million": 0,
+      "quality": 4,
+      "speed": 2,
+      "task_types": ["general_chat", "agent_tool_use", "planning", "coding", "review", "research"]
+    },
+    {
+      "id": "openai-gpt-6-2-sol",
+      "provider": "openai",
+      "model_name": "gpt-6.2-sol",
+      "enabled": true,
+      "available": true,
+      "capabilities": ["chat", "json_output", "planning", "coding", "reasoning", "research"],
+      "context_limit": 1050000,
+      "input_cost_per_million": 2.0,
+      "output_cost_per_million": 10.0,
+      "quality": 4,
+      "speed": 4,
+      "task_types": ["general_chat", "planning", "coding", "review", "research"]
+    },
+    {
+      "id": "anthropic-claude-sonnet-5-5",
+      "provider": "anthropic",
+      "model_name": "claude-sonnet-5-5",
+      "enabled": true,
+      "available": true,
+      "capabilities": ["chat", "json_output", "planning", "coding", "reasoning", "research"],
+      "context_limit": 1000000,
+      "input_cost_per_million": 2.0,
+      "output_cost_per_million": 10.0,
+      "quality": 5,
+      "speed": 4,
+      "task_types": ["general_chat", "planning", "coding", "review", "research"]
+    },
+    {
+      "id": "google-gemini-3-8-flash",
+      "provider": "google",
+      "model_name": "gemini-3.8-flash",
+      "enabled": true,
+      "available": true,
+      "capabilities": ["chat", "json_output", "planning", "coding", "reasoning", "research"],
+      "context_limit": 1000000,
+      "input_cost_per_million": 0.75,
+      "output_cost_per_million": 3.75,
+      "quality": 4,
+      "speed": 5,
+      "task_types": ["general_chat", "planning", "coding", "review", "research"],
+      "configuration": {"pricing_note": "Introductory rates valid through 2026-12-31; refresh before 2027-01-01."}
+    }
+  ]
+}
