@@ -1,0 +1,291 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "portable-ci",
+      "objective": "Land offline cross-platform CI",
+      "priority": 0,
+      "assigned_role": "developer",
+      "acceptance_criteria": [
+        "All three public standard-runner jobs pass."
+      ],
+      "authorized_scope": [
+        "Existing test-only PR."
+      ],
+      "dependencies": [],
+      "required_approvals": [
+        "Owner review and merge"
+      ],
+      "status": "awaiting_review",
+      "branches": [
+        "dev/cross-platform-tests"
+      ],
+      "pull_requests": [
+        2
+      ],
+      "verification_evidence": [
+        "https://github.com/lukapuka0/AARAN/actions/runs/50454416057"
+      ],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Review and merge before activating the shared CI baseline."
+      ],
+      "processed_instruction_ids": []
+    },
+    {
+      "id": "offline-correction",
+      "objective": "Review offline correction acceptance",
+      "priority": 1,
+      "assigned_role": "developer",
+      "acceptance_criteria": [
+        "Failed candidate is corrected without applying any patch."
+      ],
+      "authorized_scope": [
+        "Existing tested draft and review only."
+      ],
+      "dependencies": [],
+      "required_approvals": [
+        "Owner review and merge"
+      ],
+      "status": "awaiting_review",
+      "branches": [
+        "dev/offline-development-acceptance"
+      ],
+      "pull_requests": [
+        3
+      ],
+      "verification_evidence": [
+        "https://github.com/lukapuka0/AARAN/actions/runs/50458944392"
+      ],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Verify current head and obtain review in dependency order."
+      ],
+      "processed_instruction_ids": []
+    },
+    {
+      "id": "patch-evidence",
+      "objective": "Review exact staged patch evidence",
+      "priority": 1,
+      "assigned_role": "developer",
+      "acceptance_criteria": [
+        "Changed or denied patch cannot reuse a successful receipt."
+      ],
+      "authorized_scope": [
+        "Existing tested draft and review only."
+      ],
+      "dependencies": [],
+      "required_approvals": [
+        "Owner review and merge"
+      ],
+      "status": "awaiting_review",
+      "branches": [
+        "dev/staged-patch-verification"
+      ],
+      "pull_requests": [
+        4
+      ],
+      "verification_evidence": [
+        "https://github.com/lukapuka0/AARAN/actions/runs/50458944392"
+      ],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Verify current head and obtain review in dependency order."
+      ],
+      "processed_instruction_ids": []
+    },
+    {
+      "id": "verified-handoff",
+      "objective": "Review receipt-bound handoff",
+      "priority": 1,
+      "assigned_role": "developer",
+      "acceptance_criteria": [
+        "Review stays bound to its exact authorized patch."
+      ],
+      "authorized_scope": [
+        "Existing tested draft and review only."
+      ],
+      "dependencies": [
+        "patch-evidence"
+      ],
+      "required_approvals": [
+        "Owner review and merge"
+      ],
+      "status": "awaiting_review",
+      "branches": [
+        "dev/verified-review-handoff"
+      ],
+      "pull_requests": [
+        5
+      ],
+      "verification_evidence": [
+        "https://github.com/lukapuka0/AARAN/actions/runs/50458944392"
+      ],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Verify current head and obtain review in dependency order."
+      ],
+      "processed_instruction_ids": []
+    },
+    {
+      "id": "restart-approval",
+      "objective": "Review fresh approval after restart",
+      "priority": 1,
+      "assigned_role": "developer",
+      "acceptance_criteria": [
+        "Recovery pauses and never retries without fresh approval."
+      ],
+      "authorized_scope": [
+        "Existing tested draft and review only."
+      ],
+      "dependencies": [],
+      "required_approvals": [
+        "Owner review and merge"
+      ],
+      "status": "awaiting_review",
+      "branches": [
+        "dev/recovery-approval-coverage"
+      ],
+      "pull_requests": [
+        6
+      ],
+      "verification_evidence": [
+        "https://github.com/lukapuka0/AARAN/actions/runs/50458944392"
+      ],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Verify current head and obtain review in dependency order."
+      ],
+      "processed_instruction_ids": []
+    },
+    {
+      "id": "development-cli",
+      "objective": "Review integrated development pilot",
+      "priority": 1,
+      "assigned_role": "developer",
+      "acceptance_criteria": [
+        "CLI stages, verifies, corrects and presents without apply."
+      ],
+      "authorized_scope": [
+        "Existing tested draft and review only."
+      ],
+      "dependencies": [
+        "verified-handoff"
+      ],
+      "required_approvals": [
+        "Owner review and merge"
+      ],
+      "status": "awaiting_review",
+      "branches": [
+        "dev/integrated-development-cli"
+      ],
+      "pull_requests": [
+        7
+      ],
+      "verification_evidence": [
+        "https://github.com/lukapuka0/AARAN/actions/runs/50458944392"
+      ],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Verify current head and obtain review in dependency order."
+      ],
+      "processed_instruction_ids": []
+    },
+    {
+      "id": "local-model-pilot",
+      "objective": "Verify one synthetic run on the local PC",
+      "priority": 2,
+      "assigned_role": "coding_agent",
+      "acceptance_criteria": [
+        "Prove local model routing, fresh approvals and unchanged source."
+      ],
+      "authorized_scope": [
+        "Preinstalled local-only model and fixture only; no downloads."
+      ],
+      "dependencies": [
+        "development-cli"
+      ],
+      "required_approvals": [
+        "Local operator selects model and confirms offline service"
+      ],
+      "status": "blocked",
+      "branches": [],
+      "pull_requests": [],
+      "verification_evidence": [],
+      "review_findings": [],
+      "blockers": [
+        "Live inference has not been verified on the owner’s PC."
+      ],
+      "next_actions": [
+        "Check readiness after the CLI lands."
+      ],
+      "processed_instruction_ids": []
+    },
+    {
+      "id": "public-research-pilot",
+      "objective": "Plan the read-only public research pilot",
+      "priority": 3,
+      "assigned_role": "architect",
+      "acceptance_criteria": [
+        "Propose explicit request and review limits and cited task history."
+      ],
+      "authorized_scope": [
+        "Design only; live network gate stays disabled."
+      ],
+      "dependencies": [],
+      "required_approvals": [
+        "Owner approval before any live access"
+      ],
+      "status": "pending",
+      "branches": [],
+      "pull_requests": [],
+      "verification_evidence": [],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Compare the documented fixture behavior with acceptance criteria."
+      ],
+      "processed_instruction_ids": []
+    },
+    {
+      "id": "multi-file-staging",
+      "objective": "Review the two-file isolated development pilot",
+      "priority": 1,
+      "assigned_role": "developer",
+      "acceptance_criteria": [
+        "Incomplete and denied two-file candidates cannot show a verified proposal; approved edits reopen under the correct profile."
+      ],
+      "authorized_scope": [
+        "Curated synthetic text workspace only; no candidate execution or apply."
+      ],
+      "dependencies": [
+        "development-cli"
+      ],
+      "required_approvals": [
+        "Owner review and merge"
+      ],
+      "status": "awaiting_review",
+      "branches": [
+        "dev/multifile-staging-pilot"
+      ],
+      "pull_requests": [
+        10
+      ],
+      "verification_evidence": [
+        "Nine focused CLI tests on Linux and 261 passes in the combined local regression run."
+      ],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Request architectural review of exact-patch scope and separate file approvals."
+      ],
+      "processed_instruction_ids": []
+    }
+  ]
+}
