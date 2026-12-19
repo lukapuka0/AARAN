@@ -12,8 +12,10 @@
 
 These labels are interchangeable assignments, not credentials. The
 owner's direct instructions and pre-authorized scopes control actions.
-No other coordinator account is currently pre-authorized to direct
-unattended work. A capability to read GitHub is not permission to post.
+The owner authorized the separate AARAN ChatGPT architectural coordinator
+to submit proposals within existing permissions. Follow the
+[trusted intake protocol](TRUSTED_INTAKE.md) to distinguish submission from
+authorization. No distinct unattended coordinator identity is verified.
 
 ## Source of truth and submissions
 
