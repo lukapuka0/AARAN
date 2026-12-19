@@ -56,3 +56,16 @@ Staged text diffs use LF as the line delimiter and explicitly mark a
 missing final newline. A CR or Unicode separator inside a line is not a
 separate Git line. The byte-level artifact and receipt retain these
 details; no patch is applied by the verifier.
+
+## Trusted profiles for known text edits
+
+`ExactTextPatchCheck` is a reusable, in-process check for a caller that
+already knows the expected before/after bytes of each existing text file.
+It supports a small, bounded set of distinct paths and preserves LF, CRLF
+and missing final newlines. The paired CLI fixture uses this check via
+the same receipt-bound verifier. A partial patch or any extra bytes fail.
+
+Keep profiles in trusted application configuration, separate from model
+output. This is not permission to read paths, run tests selected by a
+model, or apply any proposal. It does not yet support arbitrary project
+discovery, new-file or deletion semantics, or a general correctness test.

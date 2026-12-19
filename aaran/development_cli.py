@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 from dataclasses import dataclass
-from difflib import unified_diff
 import json
 import os
 from pathlib import Path
@@ -19,6 +18,7 @@ from aaran.tasks import AgentTaskOrchestrator, PlanCoordinator, PlanningService,
 from aaran.tasks import TaskRepository, TaskStoreError
 from aaran.tasks.development import DevelopmentWorkflow
 from aaran.tasks.staged_verification import StagedPatchVerifier, StagedVerificationError
+from aaran.tasks.trusted_checks import ExactTextPatchCheck
 from security import PermissionManager, serialized_input
 
 
@@ -37,15 +37,15 @@ class _FixtureProfile:
     def files(self):
         return tuple(name for name, _, _ in self.changes)
 
+    def compile_check(self):
+        return ExactTextPatchCheck(tuple(
+            (name, before.encode("ascii"), after.encode("ascii"))
+            for name, before, after in self.changes
+        ))
+
     @property
     def expected_patch(self):
-        lines = []
-        for name, before, after in sorted(self.changes):
-            lines.extend(unified_diff(
-                before.splitlines(keepends=True), after.splitlines(keepends=True),
-                fromfile=f"a/{name}", tofile=f"b/{name}",
-            ))
-        return "".join(lines).encode("ascii")
+        return self.compile_check().expected_bytes
 
     @property
     def check_id(self):
@@ -235,8 +235,7 @@ def _compose(root, provider, model_name, profile=_SINGLE):
             raise StagedVerificationError("No dispatch-bound staged patch is available.")
         return agent.read_artifact_bytes(task_id)
 
-    expected = profile.expected_patch
-    verifier = StagedPatchVerifier(manager, read_patch, {profile.check_id: lambda patch: patch == expected})
+    verifier = StagedPatchVerifier(manager, read_patch, {profile.check_id: profile.compile_check()})
     return DevelopmentWorkflow(coordinator, verifier, read_patch, profile.check_id), orchestrator
 
 
