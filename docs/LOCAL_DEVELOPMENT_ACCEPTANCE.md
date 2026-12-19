@@ -56,7 +56,7 @@ git rev-parse HEAD
 py -3.12 -m venv .venv
 if ($LASTEXITCODE -ne 0) { throw "Could not create the pilot environment" }
 $Python = Join-Path $Checkout ".venv\Scripts\python.exe"
-& $Python -m pip install --only-binary=:all: ollama
+& $Python -m pip install --only-binary=:all: ollama==0.6.5
 if ($LASTEXITCODE -ne 0) { throw "Could not install the Python client" }
 $Model = "qwen3.5:9b"
 & $Python -B -m aaran.development_cli preflight --ollama-model $Model
@@ -108,3 +108,25 @@ reopened, and whether baseline bytes stayed unchanged. No private logs needed.
 Cloud tests use simulated inference and exercise failure, denial, history,
 and workspace behavior. They do not confirm this PC's loopback access,
 real model output, GPU utilization, or Windows end-to-end success.
+
+## One-command acceptance after setup
+
+The validation draft also provides [a reviewable PowerShell runner](../scripts/accept-local-windows.ps1).
+It does not change settings, install packages, apply patches, or answer
+permission prompts. Use a **clean, separate checkout** of
+`dev/windows-live-acceptance-check` and copy the full commit from the
+reviewed draft. Supply an already prepared Python with Ollama's Python
+client installed. For example, from that checkout:
+
+```powershell
+$Reviewed = Read-Host "Paste the full reviewed validation-draft commit"
+.\scripts\accept-local-windows.ps1 -ExpectedCommit $Reviewed -Python .\.venv\Scripts\python.exe -Model qwen3.5:9b
+```
+
+The runner requires a successful paired live run and exactly one verified
+proposal reopened by a separate CLI process. It checks the unchanged source
+bytes and prints one final PASS line with the selected model and commit.
+A zero exit code from a standalone `inspect` command is not evidence that a
+proposal verified. A metadata preflight pass is not evidence of inference.
+If the script stops, preserve the run directory for diagnosis and report
+the first failing step, without sharing private prompts, paths or logs.
