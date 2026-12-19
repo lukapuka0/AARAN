@@ -14,6 +14,7 @@ from aaran.models.contracts import ModelProviderError, ModelResponse, ModelToolC
 from aaran.agents.registry import AgentAdapterRegistry
 from aaran.domain.models import TaskStatus
 from aaran.tasks import AgentTaskOrchestrator, ImplementationPlan, PlannedTask, PlanCoordinator, PlanningService, TaskManager, TaskRepository
+from aaran.tasks.orchestrator import TaskOrchestrationError
 from security import PermissionManager
 
 
@@ -671,6 +672,123 @@ class LocalAgentTests(unittest.TestCase):
         persisted_plan = manager.load_managed_task(saved.task_id)
         self.assertEqual(persisted_plan.metadata["review_history"][0]["review"]["overall_status"], "complete")
         self.assertFalse((self.source / "planned.txt").exists())
+
+
+class OfflineDevelopmentAcceptanceTests(unittest.TestCase):
+    """Fixed fixtures, real plan dispatch and staging, no live model or shell."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.fixture = "message.txt"
+        (self.source / self.fixture).write_text("original\n", encoding="utf-8")
+        self.workspaces = self.root / "staging"
+        self.state = self.root / "task-state"
+        self.permissions = PermissionManager(mode="autonomous")
+        self.registry = AgentAdapterRegistry()
+
+    def coordinator(self, responses=()):
+        router = FakeLocalRouter(responses)
+        manager = TaskManager(
+            TaskRepository(self.state), permission_manager=self.permissions,
+            authorization_root=self.state, legacy_projection=False,
+        )
+        orchestrator = AgentTaskOrchestrator(manager, self.registry, self.permissions)
+        self.addCleanup(orchestrator.close)
+        return PlanCoordinator(orchestrator, PlanningService(router)), router
+
+    @staticmethod
+    def response(data):
+        return ModelResponse(json.dumps(data), "fixture-model", "fixture")
+
+    def plan_response(self, objective):
+        return self.response({
+            "objective": objective,
+            "tasks": [{
+                "task_id": "edit", "description": "Update the fixture message",
+                "required_agent_capabilities": ["coding"],
+                "expected_deliverables": [self.fixture],
+                "completion_criteria": ["The staged message is exactly 'ready' plus a newline."],
+            }],
+        })
+
+    def register_agent(self, adapter_type, content):
+        router = FakeLocalRouter([
+            tool("write_file", {"path": self.fixture, "content": content}),
+            final(),
+        ])
+        agent = adapter_type(router, self.permissions, self.source, self.workspaces)
+        self.registry.register(agent.agent_id, lambda: agent)
+        return agent, router
+
+    def test_rejected_candidate_can_be_corrected_by_an_alternate_agent(self):
+        class FirstAgent(LocalModelAgent):
+            agent_id = "fixture-first"
+
+        class SecondAgent(LocalModelAgent):
+            agent_id = "fixture-second"
+
+        first, _ = self.register_agent(FirstAgent, "not ready\n")
+        second, _ = self.register_agent(SecondAgent, "ready\n")
+        prior = None
+        for agent, expected in ((first, False), (second, True)):
+            with self.subTest(agent=agent.agent_id):
+                objective = "Make the staged message ready" if prior is None else "Correct the rejected message"
+                coordinator, review_router = self.coordinator([self.plan_response(objective)])
+                saved = coordinator.create_plan(objective, {"corrects_plan": prior} if prior else None)
+                with self.assertRaises(TaskOrchestrationError):
+                    asyncio.run(coordinator.dispatch_plan(saved.task_id, timeout_seconds=5))
+                coordinator.approve_plan(saved.task_id, True)
+                with patch("builtins.input", return_value="y"):
+                    dispatch = asyncio.run(coordinator.dispatch_plan(saved.task_id, timeout_seconds=5))
+                self.assertEqual(dispatch["state"], "completed")
+                task_id = dispatch["tasks"]["edit"]["task_id"]
+                task = coordinator.orchestrator.get_task(task_id)
+                self.assertEqual(task.agent_runs[-1]["agent_id"], agent.agent_id)
+                staged = TaskWorkspace.create_or_open(task_id, self.source, self.workspaces, self.permissions)
+                passed = staged.list_files() == [self.fixture] and staged.read_file(self.fixture) == "ready\n"
+                self.assertEqual(passed, expected)
+                review = {
+                    "overall_status": "complete" if passed else "incomplete",
+                    "findings": ["Fixture check passed." if passed else "Fixture check failed."],
+                    "recommended_corrections": [] if passed else ["Write exactly ready plus a newline."],
+                }
+                review_router.responses.append(self.response(review))
+                diff = agent.read_artifact(task_id)
+                self.assertIn("+++ b/message.txt", diff)
+                self.assertIn("+ready\n" if expected else "+not ready\n", diff)
+                self.assertEqual(coordinator.review_plan(saved.task_id)["overall_status"], review["overall_status"])
+
+                # Reload via a fresh coordinator and disk-backed task store.
+                reader, _ = self.coordinator()
+                reopened = reader.inspect_plan(saved.task_id)
+                self.assertEqual(reopened["review_history"][-1]["review"]["overall_status"], review["overall_status"])
+                if prior is not None:
+                    self.assertEqual(reopened["plan"]["relevant_context"]["corrects_plan"], prior)
+                    self.assertEqual(first.read_artifact(first_task_id), first_diff)
+                else:
+                    first_task_id, first_diff = task_id, diff
+                self.registry.set_enabled(agent.agent_id, False)
+                prior = saved.task_id
+        self.assertEqual((self.source / self.fixture).read_text(encoding="utf-8"), "original\n")
+
+    def test_declined_plan_never_invokes_the_coding_agent(self):
+        _, router = self.register_agent(LocalModelAgent, "ready\n")
+        objective = "Stage a fixture edit only if approved"
+        coordinator, _ = self.coordinator([self.plan_response(objective)])
+        saved = coordinator.create_plan(objective)
+        coordinator.approve_plan(saved.task_id, False)
+        with self.assertRaises(TaskOrchestrationError):
+            asyncio.run(coordinator.dispatch_plan(saved.task_id, timeout_seconds=5))
+        reader, _ = self.coordinator()
+        reopened = reader.inspect_plan(saved.task_id)
+        self.assertEqual(reopened["state"], "declined")
+        self.assertEqual(reopened["task_ids"], {})
+        self.assertEqual(router.requests, [])
+        self.assertFalse(self.workspaces.exists())
 
 
 if __name__ == "__main__":
