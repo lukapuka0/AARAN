@@ -14,6 +14,7 @@ only after its prerequisite lands and the resulting diff is checked.
 | [#5](https://github.com/lukapuka0/AARAN/pull/5) | `2e83bb02f2a8c51ef4c54a07dfcf94b53838a962` | After #4. Receipt-bound proposed review; denial or stale content cannot show readiness. |
 | [#7](https://github.com/lukapuka0/AARAN/pull/7) | `37440618cd33525190779cebeac3546da464e1f4` | After #5. Synthetic CLI, staged approval, no execution/apply; loopback Ollama wiring only, actual local inference still unverified. |
 | [#9](https://github.com/lukapuka0/AARAN/pull/9) | See live PR head; this document is part of that commit | Independent. No expansion of GitHub or execution rights. Owner must accept the queue; same-account intake needs immutable endorsement. |
+| [#10](https://github.com/lukapuka0/AARAN/pull/10) | `9cc6890a95995eb6533ebc3010dfd8eba5febdd2` | After #7. Curated two-file scope; a denied second write never shows a ready proposal. |
 
 #2 independently passed all three [hosted jobs](https://github.com/lukapuka0/AARAN/actions/runs/50454416057).
 The exact #2–#7 stack passed the [combined hosted matrix](https://github.com/lukapuka0/AARAN/actions/runs/50458944392):
@@ -21,5 +22,5 @@ The exact #2–#7 stack passed the [combined hosted matrix](https://github.com/l
 The matrix did not include #9 or test live Ollama. #8 is closed
 validation-only and must not be merged.
 
-Architectural review is requested for #4, #5, #7 and this intake policy.
+Architectural review is requested for #4, #5, #7, #10 and this intake policy.
 Owner review/merge is separate and has not been recorded for any open PR.

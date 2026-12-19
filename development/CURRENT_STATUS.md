@@ -10,6 +10,12 @@ The following changes are **not merged**.
 | [#4](https://github.com/lukapuka0/AARAN/pull/4) | Draft exact-byte static patch verification and portability fix. |
 | [#5](https://github.com/lukapuka0/AARAN/pull/5) | Draft stacked on #4; binds offline review to its verification receipt. |
 | [#7](https://github.com/lukapuka0/AARAN/pull/7) | Draft stacked on #5; interactive synthetic development CLI and opt-in local model wiring. |
+| [#9](https://github.com/lukapuka0/AARAN/pull/9) | Draft coordination hub; shared-account proposals need private immutable endorsement. |
+| [#10](https://github.com/lukapuka0/AARAN/pull/10) | Draft stacked on #7; curated two-file staging, exact verification and local acceptance checklist. |
+
+Additional verified evidence: the combined Linux tree including #9 and
+#10 passed 261 tests with one expected skip. These additions have not
+been tested on hosted Windows. See [owner review checkpoint](coordination/APPROVAL_ORDER.md).
 
 Verified: the [exact combined hosted tree](https://github.com/lukapuka0/AARAN/actions/runs/50458944392)
 passed 249 tests on Linux (1 expected skip) and 245 tests each on Windows

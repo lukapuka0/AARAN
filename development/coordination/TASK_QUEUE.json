@@ -252,6 +252,40 @@
         "Compare the documented fixture behavior with acceptance criteria."
       ],
       "processed_instruction_ids": []
+    },
+    {
+      "id": "multi-file-staging",
+      "objective": "Review the two-file isolated development pilot",
+      "priority": 1,
+      "assigned_role": "developer",
+      "acceptance_criteria": [
+        "Incomplete and denied two-file candidates cannot show a verified proposal; approved edits reopen under the correct profile."
+      ],
+      "authorized_scope": [
+        "Curated synthetic text workspace only; no candidate execution or apply."
+      ],
+      "dependencies": [
+        "development-cli"
+      ],
+      "required_approvals": [
+        "Owner review and merge"
+      ],
+      "status": "awaiting_review",
+      "branches": [
+        "dev/multifile-staging-pilot"
+      ],
+      "pull_requests": [
+        10
+      ],
+      "verification_evidence": [
+        "Nine focused CLI tests on Linux and 261 passes in the combined local regression run."
+      ],
+      "review_findings": [],
+      "blockers": [],
+      "next_actions": [
+        "Request architectural review of exact-patch scope and separate file approvals."
+      ],
+      "processed_instruction_ids": []
     }
   ]
 }
