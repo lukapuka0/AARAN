@@ -1,6 +1,7 @@
 """Provider-neutral planning, plan persistence, approval, and review services."""
 
 import json
+from math import isfinite
 from copy import deepcopy
 import re
 from dataclasses import asdict, dataclass, field
@@ -211,7 +212,25 @@ _REVIEW_SCHEMA = {
 def _decode_final_json(text):
     if not isinstance(text, str) or len(text) > 240_000:
         raise ValueError("missing_or_oversized_final_content")
-    return json.loads(text)
+    def unique_fields(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError("duplicate JSON field")
+            fields[key] = value
+        return fields
+
+    def reject_constant(_):
+        raise ValueError("non-finite JSON number")
+
+    def finite_float(value):
+        number = float(value)
+        if not isfinite(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
+    return json.loads(text, object_pairs_hook=unique_fields,
+                      parse_constant=reject_constant, parse_float=finite_float)
 
 
 class PlanningService:
