@@ -427,7 +427,11 @@ class LocalModelAgent(AgentAdapter):
         return tuple(output)
 
     def read_artifact(self, task_id, name="changes.patch"):
-        """Read only the generated unified diff for user inspection."""
+        """Read the generated unified diff for display with universal newlines."""
+        return self.read_artifact_bytes(task_id, name).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+    def read_artifact_bytes(self, task_id, name="changes.patch"):
+        """Read exact generated patch bytes under the existing artifact permission."""
         if name != "changes.patch":
             raise UnsupportedAgentOperationError("The local adapter exposes only its reviewable changes.patch artifact.")
         task_directory = self._validated_task_directory(task_id)
@@ -444,7 +448,7 @@ class LocalModelAgent(AgentAdapter):
             raise AgentWorkspaceError("The change set exceeds the console inspection limit; inspect it from its saved artifact path.")
         if not self.permissions.authorize_path(path, task_directory, "read"):
             raise PermissionError("Permission denied while reading the saved change set.")
-        return path.read_text(encoding="utf-8")
+        return path.read_bytes()
 
     def cancel(self, task_id):
         with self._lock:
