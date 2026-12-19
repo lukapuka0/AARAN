@@ -31,8 +31,12 @@ finished candidate; start a fresh run if one was interrupted.
 
 With an already installed local model that supports JSON and tool calls,
 add `--ollama-model INSTALLED_TAG` to the same run command. The CLI uses the
-existing adapter with a fixed loopback endpoint and no environment proxy
-or cloud fallback. It neither downloads a model nor uses a paid API. The
+existing adapter with a fixed loopback endpoint, no redirects or proxies,
+and no cloud fallback. The Ollama server must report cloud disabled before
+each inference; older servers without that status fail closed. Configure
+the server using [Ollama's local-only settings](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
+and do not supply an Ollama API key. The pilot neither downloads a model
+nor uses a paid API. The
 adapter boundary is tested with a fake Ollama transport; live inference and
 GPU performance are not verified by these tests. Start with an existing
 small tool-capable model rather than selecting a larger model for this

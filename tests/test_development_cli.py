@@ -108,12 +108,29 @@ class DevelopmentCLITests(unittest.TestCase):
 
         transport.chat.side_effect = chat
         client = Mock(return_value=transport)
-        with patch.dict(sys.modules, {"ollama": SimpleNamespace(Client=client)}):
+        with patch.dict(sys.modules, {"ollama": SimpleNamespace(Client=client)}), patch.dict(
+            "os.environ", {"OLLAMA_API_KEY": ""}
+        ), patch.object(cli, "_require_offline_server") as offline:
             code, output, errors, _ = self.invoke(
                 ["run", "Make the staged message ready", "--run-dir", str(self.root),
                  "--ollama-model", "fixture-tag"], "yyy",
             )
         self.assertEqual((code, errors), (0, ""))
-        client.assert_called_once_with(host="http://127.0.0.1:11434", timeout=60.0, trust_env=False)
+        client.assert_called_once_with(
+            host="http://127.0.0.1:11434", timeout=60.0, trust_env=False, follow_redirects=False,
+        )
+        self.assertEqual(offline.call_count, 4)
         self.assertEqual(transport.chat.call_count, 4)
         self.assertIn('"ready_for_human_approval": true', output)
+
+    def test_ollama_cloud_setting_unknown_or_enabled_fails_closed(self):
+        response = Mock()
+        args = {"timeout": 3.0, "trust_env": False, "follow_redirects": False}
+        with patch("httpx.get", return_value=response) as probe:
+            for body in ({}, {"cloud": {"disabled": False}}, {"cloud": {"disabled": "true"}}):
+                response.json.return_value = body
+                with self.assertRaises(ValueError):
+                    cli._require_offline_server()
+            response.json.return_value = {"cloud": {"disabled": True}}
+            cli._require_offline_server()
+            probe.assert_called_with("http://127.0.0.1:11434/api/status", **args)

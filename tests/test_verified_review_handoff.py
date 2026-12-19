@@ -78,7 +78,7 @@ class VerifiedReviewHandoffTests(unittest.TestCase):
                 runs[0].get("agent_id"), runs[0].get("dispatch_id")
             ) != (agent_id, dispatch_id):
                 raise StagedVerificationError("Fixture dispatch does not match the staged patch.")
-            return self.adapter.read_artifact(task_id).encode("utf-8")
+            return self.adapter.read_artifact_bytes(task_id)
 
         return StagedPatchVerifier(
             manager, read_patch,

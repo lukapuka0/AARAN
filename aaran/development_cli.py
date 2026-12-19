@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -76,6 +77,40 @@ def _router(provider, model_name, permissions):
     )
 
 
+def _require_offline_server():
+    import httpx
+
+    try:
+        response = httpx.get(
+            "http://127.0.0.1:11434/api/status", timeout=3.0, trust_env=False,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        raise ValueError("The Ollama server did not confirm offline mode.") from None
+    cloud = payload.get("cloud") if isinstance(payload, dict) else None
+    if not isinstance(cloud, dict) or cloud.get("disabled") is not True:
+        raise ValueError("This pilot requires an Ollama server reporting cloud disabled.")
+
+
+def _ollama_provider():
+    from aaran.models.providers import OllamaProvider
+    from ollama import Client
+
+    if os.environ.get("OLLAMA_API_KEY"):
+        raise ValueError("Use a local-only environment without OLLAMA_API_KEY.")
+
+    class _OfflineOllama(OllamaProvider):
+        def generate(self, model_spec, request):
+            _require_offline_server()
+            return super().generate(model_spec, request)
+
+    return _OfflineOllama(client=Client(
+        host="http://127.0.0.1:11434", timeout=60.0, trust_env=False, follow_redirects=False,
+    ))
+
+
 def _layout(root):
     return root / "project", root / "agent-workspaces", root / "state"
 
@@ -104,7 +139,7 @@ def _compose(root, provider, model_name):
             runs[0].get("agent_id"), runs[0].get("dispatch_id")
         ) != (agent_id, dispatch_id):
             raise StagedVerificationError("No dispatch-bound staged patch is available.")
-        return agent.read_artifact(task_id).encode("utf-8")
+        return agent.read_artifact_bytes(task_id)
 
     verifier = StagedPatchVerifier(manager, read_patch, {_CHECK: lambda patch: patch == _EXPECTED})
     return DevelopmentWorkflow(coordinator, verifier, read_patch, _CHECK), orchestrator
@@ -176,12 +211,7 @@ def main(argv=None):
         if args.command == "run":
             if args.ollama_model:
                 # Provider-specific composition only; the workflow is unchanged.
-                from aaran.models.providers import OllamaProvider
-                from ollama import Client
-                # Do not send localhost traffic through environment-configured proxies.
-                provider = OllamaProvider(client=Client(
-                    host="http://127.0.0.1:11434", timeout=60.0, trust_env=False
-                ))
+                provider = _ollama_provider()
                 model = args.ollama_model
             root = _create_run(args.run_dir)
             print(f"Run directory: {root}", flush=True)
