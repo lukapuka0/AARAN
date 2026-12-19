@@ -12,11 +12,12 @@ import tempfile
 from aaran.agents.local import LocalModelAgent
 from aaran.agents.registry import AgentAdapterRegistry
 from aaran.models import ModelRegistry, ModelResponse, ModelRouter, ModelSelectionSettings, ModelSpec, ModelToolCall
-from aaran.models.contracts import ModelError, ProviderCapabilities
+from aaran.models.contracts import ModelError, ModelSelectionError, ProviderCapabilities
 from aaran.models.registry import ProviderSpec
 from aaran.tasks import AgentTaskOrchestrator, PlanCoordinator, PlanningService, TaskManager, TaskOrchestrationError
 from aaran.tasks import TaskRepository, TaskStoreError
 from aaran.tasks.development import DevelopmentWorkflow
+from aaran.tasks.planning import StructuredResponseError
 from aaran.tasks.staged_verification import StagedPatchVerifier, StagedVerificationError
 from aaran.tasks.trusted_checks import ExactTextPatchCheck
 from security import PermissionManager, serialized_input
@@ -213,7 +214,7 @@ def _history(root):
     return records
 
 
-def _compose(root, provider, model_name, profile=_SINGLE):
+def _compose(root, provider, model_name, profile=_SINGLE, *, local_repair=False):
     source, staging, state = _layout(root)
     operation_permissions = PermissionManager(mode="assist")
     router = _router(provider, model_name, operation_permissions)
@@ -222,7 +223,11 @@ def _compose(root, provider, model_name, profile=_SINGLE):
     agents = AgentAdapterRegistry()
     agents.register(agent.agent_id, lambda: agent)
     orchestrator = AgentTaskOrchestrator(manager, agents, operation_permissions, max_workers=1)
-    coordinator = PlanCoordinator(orchestrator, PlanningService(router))
+    planner = PlanningService(
+        router, local_repair=local_repair,
+        single_coding_task=True,
+    )
+    coordinator = PlanCoordinator(orchestrator, planner)
 
     def read_patch(task_id, agent_id, dispatch_id):
         current = manager.load_managed_task(task_id)
@@ -273,15 +278,32 @@ def _present(workflow, plan_id, profile, *, json_only=False):
     return result
 
 
+def _prepare(workflow, objective, context, *, corrects=None):
+    try:
+        return workflow.prepare(objective, context, corrects=corrects)
+    except ModelSelectionError:
+        raise _PilotStageError("planning: model_unavailable") from None
+    except _LocalOllamaPreflightError:
+        raise
+    except ModelError:
+        raise _PilotStageError("planning: provider_request_failed") from None
+    except (TaskStoreError, PermissionError):
+        raise _PilotStageError("planning: save_failed") from None
+
+
+class _PilotStageError(RuntimeError):
+    """Fixed operator-facing stage/category, never external error text."""
+
+
 async def _run(workflow, objective, profile):
     context = {"scope": "synthetic text fixture only", "policy": profile.policy,
                "required_plan": "Exactly one task with the coding capability. No execution or apply."}
-    plan_id = workflow.prepare(objective, context)
+    plan_id = _prepare(workflow, objective, context)
     print(f"Plan ID: {plan_id}", flush=True)
     result = await workflow.stage(plan_id, approved=_approval(workflow, plan_id))
     _present(workflow, plan_id, profile)
     if result["verification"] == "failed":
-        correction = workflow.prepare(objective, context, corrects=plan_id)
+        correction = _prepare(workflow, objective, context, corrects=plan_id)
         print(f"Correction plan ID: {correction}", flush=True)
         await workflow.stage(correction, approved=_approval(workflow, correction))
         result = _present(workflow, correction, profile)
@@ -340,7 +362,10 @@ def main(argv=None):
             return 0
         if args.command != "run":
             provider = _ScriptedProvider(profile)
-        workflow, orchestrator = _compose(root, provider, model, profile)
+        workflow, orchestrator = _compose(
+            root, provider, model, profile,
+            local_repair=args.command == "run" and args.ollama_model is not None,
+        )
         if args.command == "inspect":
             _present(workflow, args.plan_id, profile, json_only=args.json)
             return 0
@@ -352,6 +377,13 @@ def main(argv=None):
             print(json.dumps({task.task_id: task.status.value for task in records}, indent=2))
             return 0
         return asyncio.run(_run(workflow, args.objective, profile))
+    except StructuredResponseError as error:
+        print(f"Development pilot stopped [{error.stage}: {error.category}; responses={error.attempts}]. "
+              "No changes were applied.", file=sys.stderr)
+        return 2
+    except _PilotStageError as error:
+        print(f"Development pilot stopped [{error}]. No changes were applied.", file=sys.stderr)
+        return 2
     except _LocalOllamaPreflightError as error:
         print(f"Local Ollama pilot stopped: {error}", file=sys.stderr)
         return 2
