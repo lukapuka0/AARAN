@@ -61,3 +61,16 @@ jobs:
           if (-not $rejected) { throw 'Wrong-commit validation did not stop before Python.' }
           python -B -u -c "import asyncio,faulthandler; faulthandler.dump_traceback_later(6,exit=True); asyncio.run(asyncio.sleep(0)); faulthandler.cancel_dump_traceback_later(); print('asyncio passed')"
           if ($LASTEXITCODE -ne 0) { throw 'Plain Python asyncio did not start.' }
+      - name: Test the Python acceptance entry point without inference
+        shell: python
+        run: |
+          import subprocess
+          import sys
+          result = subprocess.run(
+              [sys.executable, "-B", "scripts/accept_local_windows.py",
+               "--expected-commit", "0" * 40, "--model", "offline-test:9b"],
+              capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=20,
+          )
+          assert result.returncode == 1
+          assert result.stdout.strip() == ""
+          assert result.stderr.strip() == "STOP: This checkout does not match the reviewed commit."

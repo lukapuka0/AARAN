@@ -166,3 +166,10 @@ or reasoning. Ollama receives a [JSON schema](https://docs.ollama.com/capabiliti
 on plan and review turns, not on tool turns. The pilot retries an invalid
 final response once on the local route using a fixed correction prompt.
 The validator still checks plan semantics before any approval or dispatch.
+
+The opt-in local pilot can also repair one malformed agent completion
+summary, when the original turn and time budget permits. This recovery
+turn is text-only: it requests a structured summary of recorded results,
+does not grant tools, and fails if the model requests an action. It does
+not repeat writes or dispatch, override a failed/denied operation, or
+change the exact-patch review requirement.
