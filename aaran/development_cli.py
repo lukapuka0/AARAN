@@ -24,6 +24,7 @@ from security import PermissionManager, serialized_input
 
 _CAPABILITIES = frozenset({"chat", "json_output", "tool_calling"})
 _MARKER = "AARAN offline development pilot v1"
+_OLLAMA_LOOPBACK = "http://127.0.0.1:11434"
 
 
 @dataclass(frozen=True)
@@ -124,29 +125,55 @@ def _router(provider, model_name, permissions):
     )
 
 
-def _require_offline_server():
+class _LocalOllamaPreflightError(ValueError):
+    """A safe, fixed diagnostic about the pilot's local provider."""
+
+
+def _ollama_metadata(path):
     import httpx
 
     try:
         response = httpx.get(
-            "http://127.0.0.1:11434/api/status", timeout=3.0, trust_env=False,
+            _OLLAMA_LOOPBACK + path, timeout=3.0, trust_env=False,
             follow_redirects=False,
         )
         response.raise_for_status()
-        payload = response.json()
+        return response.json()
+    except httpx.TimeoutException:
+        raise _LocalOllamaPreflightError("Ollama's loopback service timed out.") from None
+    except httpx.ConnectError:
+        raise _LocalOllamaPreflightError("Could not connect to Ollama on this computer.") from None
     except (httpx.HTTPError, ValueError):
-        raise ValueError("The Ollama server did not confirm offline mode.") from None
+        raise _LocalOllamaPreflightError("Ollama did not return usable local service metadata.") from None
+
+
+def _require_offline_server():
+    payload = _ollama_metadata("/api/status")
     cloud = payload.get("cloud") if isinstance(payload, dict) else None
     if not isinstance(cloud, dict) or cloud.get("disabled") is not True:
-        raise ValueError("This pilot requires an Ollama server reporting cloud disabled.")
+        raise _LocalOllamaPreflightError("Ollama must report cloud features disabled.")
 
 
-def _ollama_provider():
+def _check_local_ollama(model_name):
+    if not model_name or model_name != model_name.strip():
+        raise _LocalOllamaPreflightError("Supply the exact installed Ollama model tag.")
+    if os.environ.get("OLLAMA_API_KEY"):
+        raise _LocalOllamaPreflightError("Use the local-only pilot without an Ollama API key.")
+    _require_offline_server()
+    payload = _ollama_metadata("/api/tags")
+    installed = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(installed, list):
+        raise _LocalOllamaPreflightError("Ollama did not return an installed model list.")
+    if not any(isinstance(item, dict) and model_name == (item.get("model") or item.get("name"))
+               for item in installed):
+        raise _LocalOllamaPreflightError("That exact model tag is not installed. No model was downloaded.")
+
+
+def _ollama_provider(model_name):
     from aaran.models.providers import OllamaProvider
     from ollama import Client
 
-    if os.environ.get("OLLAMA_API_KEY"):
-        raise ValueError("Use a local-only environment without OLLAMA_API_KEY.")
+    _check_local_ollama(model_name)
 
     class _OfflineOllama(OllamaProvider):
         def generate(self, model_spec, request):
@@ -154,7 +181,7 @@ def _ollama_provider():
             return super().generate(model_spec, request)
 
     return _OfflineOllama(client=Client(
-        host="http://127.0.0.1:11434", timeout=60.0, trust_env=False, follow_redirects=False,
+        host=_OLLAMA_LOOPBACK, timeout=60.0, trust_env=False, follow_redirects=False,
     ))
 
 
@@ -269,6 +296,8 @@ def main(argv=None):
     run.add_argument("--run-dir", type=Path, help="a directory that does not yet exist")
     run.add_argument("--ollama-model", metavar="INSTALLED_TAG",
                      help="opt in to a model already installed in the local Ollama service")
+    preflight = sub.add_parser("preflight", help="check Ollama locally without running inference")
+    preflight.add_argument("--ollama-model", required=True, metavar="INSTALLED_TAG")
     inspect = sub.add_parser("inspect", help="reopen a plan without inference or dispatch")
     inspect.add_argument("run_dir", type=Path)
     inspect.add_argument("plan_id")
@@ -279,13 +308,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     orchestrator = None
     try:
+        if args.command == "preflight":
+            _check_local_ollama(args.ollama_model)
+            print("Ollama is reachable, cloud features are disabled, and the tag is installed. No inference ran.")
+            return 0
         model = "offline-fixture"
         if args.command == "run":
             profile = _PROFILES[args.fixture_profile]
             provider = _ScriptedProvider(profile)
-            if args.ollama_model:
+            if args.ollama_model is not None:
                 # Provider-specific composition only; the workflow is unchanged.
-                provider = _ollama_provider()
+                provider = _ollama_provider(args.ollama_model)
                 model = args.ollama_model
             root = _create_run(args.run_dir, profile)
             print(f"Run directory: {root}", flush=True)
@@ -317,6 +350,9 @@ def main(argv=None):
             print(json.dumps({task.task_id: task.status.value for task in records}, indent=2))
             return 0
         return asyncio.run(_run(workflow, args.objective, profile))
+    except _LocalOllamaPreflightError as error:
+        print(f"Local Ollama pilot stopped: {error}", file=sys.stderr)
+        return 2
     except (EOFError, KeyboardInterrupt):
         print("Stopped. No changes were applied; use inspect to reopen saved history.", file=sys.stderr)
         return 2
