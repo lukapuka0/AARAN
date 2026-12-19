@@ -377,7 +377,7 @@ class TaskWorkspace:
             if any(_reparse(parent) for parent in (target.parent, *target.parent.parents) if parent != self.root.parent):
                 raise AgentWorkspaceError("Workspace write traversed a linked path.")
             target = self.resolve(relative, "write", authorize=False)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, prefix=".aaran-", suffix=".tmp", delete=False) as handle:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=target.parent, prefix=".aaran-", suffix=".tmp", delete=False) as handle:
                 temporary = Path(handle.name)
                 handle.write(content)
                 handle.flush()
@@ -430,7 +430,7 @@ class TaskWorkspace:
             raise AgentWorkspaceError("Change-set storage was redirected.")
         if patch_path.exists() and patch_path.stat().st_nlink > 1:
             raise AgentWorkspaceError("Change-set storage is unexpectedly hard-linked.")
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.task_directory, prefix=".change-set-", suffix=".tmp", delete=False) as handle:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=self.task_directory, prefix=".change-set-", suffix=".tmp", delete=False) as handle:
             temporary = Path(handle.name)
             handle.write("".join(patch_lines))
             handle.flush()
