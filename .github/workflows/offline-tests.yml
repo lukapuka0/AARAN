@@ -41,3 +41,23 @@ jobs:
         run: 'python -m pip install --only-binary=:all: -r requirements-test.txt'
       - name: Run offline regression suite
         run: python -B -m unittest discover -s tests -v
+      - name: Validate the reviewed PowerShell wrapper offline
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path (Get-Location) 'scripts/accept-local-windows.ps1'),
+            [ref]$tokens, [ref]$errors)
+          if ($errors.Count -ne 0) { throw ($errors | Out-String) }
+          $rejected = $false
+          try {
+            & ./scripts/accept-local-windows.ps1 -ExpectedCommit ('0' * 40) -Python 'not-used.exe'
+          } catch {
+            if ($_.Exception.Message -ne 'This checkout does not match the reviewed commit.') { throw }
+            $rejected = $true
+          }
+          if (-not $rejected) { throw 'Wrong-commit validation did not stop before Python.' }
+          python -B -u -c "import asyncio,faulthandler; faulthandler.dump_traceback_later(6,exit=True); asyncio.run(asyncio.sleep(0)); faulthandler.cancel_dump_traceback_later(); print('asyncio passed')"
+          if ($LASTEXITCODE -ne 0) { throw 'Plain Python asyncio did not start.' }

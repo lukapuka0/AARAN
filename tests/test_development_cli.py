@@ -79,6 +79,24 @@ class DevelopmentCLITests(unittest.TestCase):
         self.assertEqual((code, output, prompt.call_count), (2, "", 0))
         self.assertFalse(self.root.exists())
 
+    def test_json_inspect_reports_exact_paired_readiness_not_process_success(self):
+        code, output, _, _ = self.invoke(
+            ["run", "Synchronize both files", "--fixture-profile", "paired", "--run-dir", str(self.root)],
+            "y" * 7,
+        )
+        self.assertEqual(code, 0)
+        initial, correction = re.findall(r"[Pp]lan ID: ([a-f0-9-]+)", output)
+        for plan, ready in ((initial, False), (correction, True)):
+            code, reopened, errors, prompt = self.invoke(["inspect", str(self.root), plan, "--json"])
+            self.assertEqual((code, errors, prompt.call_count), (0, "", 0))
+            self.assertIs(json.loads(reopened)["ready_for_human_approval"], ready)
+        patch_file = next((self.root / "agent-workspaces").glob(f"plan_{correction}*/changes.patch"))
+        patch_file.write_bytes(b"changed\n")
+        code, reopened, _, _ = self.invoke(["inspect", str(self.root), correction, "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(reopened)["verification"], "stale")
+        self.assertFalse(json.loads(reopened)["ready_for_human_approval"])
+
     def test_declining_plan_never_creates_staging_workspace(self):
         code, message, errors, prompt = self.run_demo("n")
         self.assertEqual((code, errors, prompt.call_count), (1, "", 1))
