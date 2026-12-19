@@ -1,0 +1,221 @@
+"""Opt-in development pilot. Only a fresh synthetic text project is in scope."""
+
+import argparse
+import asyncio
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+from aaran.agents.local import LocalModelAgent
+from aaran.agents.registry import AgentAdapterRegistry
+from aaran.models import ModelRegistry, ModelResponse, ModelRouter, ModelSelectionSettings, ModelSpec, ModelToolCall
+from aaran.models.contracts import ModelError, ProviderCapabilities
+from aaran.models.registry import ProviderSpec
+from aaran.tasks import AgentTaskOrchestrator, PlanCoordinator, PlanningService, TaskManager, TaskOrchestrationError
+from aaran.tasks import TaskRepository, TaskStoreError
+from aaran.tasks.development import DevelopmentWorkflow
+from aaran.tasks.staged_verification import StagedPatchVerifier, StagedVerificationError
+from security import PermissionManager, serialized_input
+
+
+_POLICY = "Change only message.txt from 'original' to 'ready' with a final newline."
+_CHECK = "fixture-message-v1"
+_EXPECTED = b"--- a/message.txt\n+++ b/message.txt\n@@ -1 +1 @@\n-original\n+ready\n"
+_CAPABILITIES = frozenset({"chat", "json_output", "tool_calling"})
+_MARKER = "AARAN offline development pilot v1\n"
+
+
+class _ScriptedProvider:
+    capabilities = ProviderCapabilities(_CAPABILITIES)
+
+    def __init__(self):
+        self.attempt = 0
+        self.wrote = False
+
+    def is_available(self, _model):
+        return True
+
+    def generate(self, model, request):
+        pid, mid = model.provider_id, model.model_id
+        if request.task_type == "planning":
+            self.attempt += 1
+            self.wrote = False
+            return ModelResponse(json.dumps({
+                "objective": json.loads(request.messages[-1]["content"])["objective"],
+                "tasks": [{
+                    "task_id": "message", "description": _POLICY,
+                    "required_agent_capabilities": ["coding"],
+                    "expected_deliverables": ["message.txt"], "completion_criteria": [_POLICY],
+                }],
+            }), pid, mid)
+        if request.task_type == "review":
+            return ModelResponse(json.dumps({
+                "overall_status": "complete", "findings": ["Scripted review: the static fixture check passed."],
+            }), pid, mid)
+        if request.task_type != "agent_tool_use":
+            raise ValueError("Unexpected task type in the offline pilot.")
+        if not self.wrote:
+            self.wrote = True
+            value = "not ready\n" if self.attempt == 1 else "ready\n"
+            return ModelResponse("", pid, mid, tool_calls=[
+                ModelToolCall("write_file", {"path": "message.txt", "content": value}),
+            ])
+        return ModelResponse(json.dumps({
+            "status": "completed", "summary": "Updated a staged text fixture.",
+            "needs_approval": [], "unsupported_operations": [],
+        }), pid, mid)
+
+
+def _router(provider, model_name, permissions):
+    route = ProviderSpec("pilot", "injected", enabled=True, local=True)
+    model = ModelSpec("pilot", route.provider_id, model_name, _CAPABILITIES)
+    return ModelRouter(
+        ModelRegistry([route], [model]), {route.provider_id: provider}, permissions,
+        ModelSelectionSettings(local_only=True, cloud_enabled=False),
+    )
+
+
+def _layout(root):
+    return root / "project", root / "agent-workspaces", root / "state"
+
+
+def _compose(root, provider, model_name):
+    source, staging, state = _layout(root)
+    operation_permissions = PermissionManager(mode="assist")
+    # Only private application bookkeeping in this dedicated run directory;
+    # the agent cannot see/import this manager or write to task history.
+    state_permissions = PermissionManager(mode="autonomous")
+    router = _router(provider, model_name, operation_permissions)
+    manager = TaskManager(TaskRepository(state), permission_manager=state_permissions,
+                          authorization_root=state, legacy_projection=False)
+    agent = LocalModelAgent(router, operation_permissions, source, staging)
+    agents = AgentAdapterRegistry()
+    agents.register(agent.agent_id, lambda: agent)
+    orchestrator = AgentTaskOrchestrator(manager, agents, operation_permissions, max_workers=1)
+    coordinator = PlanCoordinator(orchestrator, PlanningService(router))
+
+    def read_patch(task_id, agent_id, dispatch_id):
+        current = manager.load_managed_task(task_id)
+        runs = current.agent_runs if current is not None else []
+        # Local artifacts are task-scoped. This pilot never resumes an agent
+        # or reuses a task's staging area for a second attempt.
+        if len(runs) != 1 or agent_id != agent.agent_id or (
+            runs[0].get("agent_id"), runs[0].get("dispatch_id")
+        ) != (agent_id, dispatch_id):
+            raise StagedVerificationError("No dispatch-bound staged patch is available.")
+        return agent.read_artifact(task_id).encode("utf-8")
+
+    verifier = StagedPatchVerifier(manager, read_patch, {_CHECK: lambda patch: patch == _EXPECTED})
+    return DevelopmentWorkflow(coordinator, verifier, read_patch, _CHECK), orchestrator
+
+
+def _create_run(path):
+    root = (path.expanduser().absolute() if path is not None
+            else Path(tempfile.mkdtemp(prefix="aaran-development-")).resolve())
+    if path is not None:
+        root.mkdir()  # Refuse all existing directories, including existing projects.
+    source, _, _ = _layout(root)
+    source.mkdir()
+    (source / "message.txt").write_bytes(b"original\n")
+    (root / "pilot.txt").write_text(_MARKER, encoding="utf-8")
+    return root
+
+
+def _approval(workflow, plan_id):
+    plan = workflow.coordinator.inspect_plan(plan_id)["plan"]
+    print(json.dumps(plan, indent=2))  # Escapes control characters in model text.
+    return serialized_input("Approve this plan for staging only? (y/n): ").strip().lower() == "y"
+
+
+def _present(workflow, plan_id):
+    result = workflow.inspect(plan_id)
+    print(json.dumps(result, indent=2))
+    if result["ready_for_human_approval"]:
+        print("Verified proposal for human approval (not applied):")
+        # The only permitted output for this pilot is the fixed ASCII patch.
+        data = workflow.preview(plan_id)
+        if data != _EXPECTED:
+            raise TaskOrchestrationError("Unexpected patch when presenting the verified proposal.")
+        print(data.decode("ascii"), end="")
+    return result
+
+
+async def _run(workflow, objective):
+    context = {"scope": "synthetic text fixture only", "policy": _POLICY,
+               "required_plan": "Exactly one task with the coding capability. No execution or apply."}
+    plan_id = workflow.prepare(objective, context)
+    print(f"Plan ID: {plan_id}", flush=True)
+    result = await workflow.stage(plan_id, approved=_approval(workflow, plan_id))
+    _present(workflow, plan_id)
+    if result["verification"] == "failed":
+        correction = workflow.prepare(objective, context, corrects=plan_id)
+        print(f"Correction plan ID: {correction}", flush=True)
+        await workflow.stage(correction, approved=_approval(workflow, correction))
+        result = _present(workflow, correction)
+    return 0 if result["ready_for_human_approval"] else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="plan, stage, verify, and review a synthetic change")
+    run.add_argument("objective")
+    run.add_argument("--run-dir", type=Path, help="a directory that does not yet exist")
+    run.add_argument("--ollama-model", metavar="INSTALLED_TAG",
+                     help="opt in to a model already installed in the local Ollama service")
+    inspect = sub.add_parser("inspect", help="reopen a plan without inference or dispatch")
+    inspect.add_argument("run_dir", type=Path)
+    inspect.add_argument("plan_id")
+    recover = sub.add_parser("recover", help="mark interrupted tasks paused; never rerun them")
+    recover.add_argument("run_dir", type=Path)
+    args = parser.parse_args(argv)
+    orchestrator = None
+    try:
+        provider, model = _ScriptedProvider(), "offline-fixture"
+        if args.command == "run":
+            if args.ollama_model:
+                # Provider-specific composition only; the workflow is unchanged.
+                from aaran.models.providers import OllamaProvider
+                from ollama import Client
+                # Do not send localhost traffic through environment-configured proxies.
+                provider = OllamaProvider(client=Client(
+                    host="http://127.0.0.1:11434", timeout=60.0, trust_env=False
+                ))
+                model = args.ollama_model
+            root = _create_run(args.run_dir)
+            print(f"Run directory: {root}", flush=True)
+        else:
+            root = args.run_dir.expanduser().resolve()
+            marker = root / "pilot.txt"
+            if (not marker.is_file() or marker.is_symlink() or marker.stat().st_size > 128
+                    or marker.read_text(encoding="utf-8") != _MARKER):
+                raise ValueError("Not an AARAN development pilot directory.")
+            if any(path.is_symlink() or path.resolve() != path for path in _layout(root)):
+                raise ValueError("Redirected pilot directories are not supported.")
+        workflow, orchestrator = _compose(root, provider, model)
+        if args.command == "inspect":
+            _present(workflow, args.plan_id)
+            return 0
+        if args.command == "recover":
+            answer = serialized_input("Is the original run stopped? Mark interrupted tasks paused? (y/n): ")
+            if answer.strip().lower() != "y":
+                return 1
+            records = orchestrator.recover_after_restart()
+            print(json.dumps({task.task_id: task.status.value for task in records}, indent=2))
+            return 0
+        return asyncio.run(_run(workflow, args.objective))
+    except (EOFError, KeyboardInterrupt):
+        print("Stopped. No changes were applied; use inspect to reopen saved history.", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, ImportError, ModelError, TaskStoreError, RuntimeError) as error:
+        # Do not echo provider/model output or paths from error text.
+        print(f"Development pilot stopped ({type(error).__name__}). No changes were applied.", file=sys.stderr)
+        return 2
+    finally:
+        if orchestrator is not None:
+            orchestrator.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
