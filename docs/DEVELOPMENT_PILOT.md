@@ -73,3 +73,12 @@ passes from #2 cover only #2, not these later drafts. The pilot adds tests
 for correction and restart readback, permission denial, stale evidence,
 unmodified source, refusing an existing project, and the optional local
 adapter wiring.
+
+## Multiple-file acceptance
+
+Choose `--fixture-profile paired` to require both a message and a status
+edit. The profile is selected by the operator, not the model, and follows
+the run across readback. The static verifier rejects any partial or
+unexpected patch. Each staged write still has its own permission prompt.
+This is a curated fixture profile, not a general-purpose arbitrary project
+or test runner. See the [local acceptance checklist](LOCAL_DEVELOPMENT_ACCEPTANCE.md).

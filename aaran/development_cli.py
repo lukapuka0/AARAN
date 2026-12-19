@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+from dataclasses import dataclass
+from difflib import unified_diff
 import json
 import os
 from pathlib import Path
@@ -20,17 +22,56 @@ from aaran.tasks.staged_verification import StagedPatchVerifier, StagedVerificat
 from security import PermissionManager, serialized_input
 
 
-_POLICY = "Change only message.txt from 'original' to 'ready' with a final newline."
-_CHECK = "fixture-message-v1"
-_EXPECTED = b"--- a/message.txt\n+++ b/message.txt\n@@ -1 +1 @@\n-original\n+ready\n"
 _CAPABILITIES = frozenset({"chat", "json_output", "tool_calling"})
-_MARKER = "AARAN offline development pilot v1\n"
+_MARKER = "AARAN offline development pilot v1"
+
+
+@dataclass(frozen=True)
+class _FixtureProfile:
+    name: str
+    policy: str
+    changes: tuple[tuple[str, str, str], ...]
+
+    @property
+    def files(self):
+        return tuple(name for name, _, _ in self.changes)
+
+    @property
+    def expected_patch(self):
+        lines = []
+        for name, before, after in sorted(self.changes):
+            lines.extend(unified_diff(
+                before.splitlines(keepends=True), after.splitlines(keepends=True),
+                fromfile=f"a/{name}", tofile=f"b/{name}",
+            ))
+        return "".join(lines).encode("ascii")
+
+    @property
+    def check_id(self):
+        return f"fixture-{self.name}-v1"
+
+    @property
+    def marker(self):
+        return _MARKER + ("\n" if self.name == "message" else f":{self.name}\n")
+
+
+_SINGLE = _FixtureProfile(
+    "message", "Change only message.txt from 'original' to 'ready' with a final newline.",
+    (("message.txt", "original\n", "ready\n"),),
+)
+_PAIRED = _FixtureProfile(
+    "paired", "Update only message.txt (original to ready) and status.txt (pending to checked). "
+    "Both files must end in a newline.",
+    (("message.txt", "original\n", "ready\n"), ("status.txt", "pending\n", "checked\n")),
+)
+_PROFILES = {profile.name: profile for profile in (_SINGLE, _PAIRED)}
 
 
 class _ScriptedProvider:
     capabilities = ProviderCapabilities(_CAPABILITIES)
 
-    def __init__(self):
+    def __init__(self, profile=_SINGLE):
+        self.profile = profile
         self.attempt = 0
         self.wrote = False
 
@@ -45,9 +86,9 @@ class _ScriptedProvider:
             return ModelResponse(json.dumps({
                 "objective": json.loads(request.messages[-1]["content"])["objective"],
                 "tasks": [{
-                    "task_id": "message", "description": _POLICY,
+                    "task_id": "message", "description": self.profile.policy,
                     "required_agent_capabilities": ["coding"],
-                    "expected_deliverables": ["message.txt"], "completion_criteria": [_POLICY],
+                    "expected_deliverables": list(self.profile.files), "completion_criteria": [self.profile.policy],
                 }],
             }), pid, mid)
         if request.task_type == "review":
@@ -58,10 +99,16 @@ class _ScriptedProvider:
             raise ValueError("Unexpected task type in the offline pilot.")
         if not self.wrote:
             self.wrote = True
-            value = "not ready\n" if self.attempt == 1 else "ready\n"
-            return ModelResponse("", pid, mid, tool_calls=[
-                ModelToolCall("write_file", {"path": "message.txt", "content": value}),
-            ])
+            calls = [
+                ModelToolCall("write_file", {"path": name, "content": after})
+                for name, _, after in self.profile.changes
+            ]
+            if self.attempt == 1:
+                if len(calls) > 1:
+                    calls.pop()  # Incomplete multi-file candidate must not pass.
+                else:
+                    calls[0] = ModelToolCall("write_file", {"path": "message.txt", "content": "not ready\n"})
+            return ModelResponse("", pid, mid, tool_calls=calls)
         return ModelResponse(json.dumps({
             "status": "completed", "summary": "Updated a staged text fixture.",
             "needs_approval": [], "unsupported_operations": [],
@@ -115,7 +162,7 @@ def _layout(root):
     return root / "project", root / "agent-workspaces", root / "state"
 
 
-def _compose(root, provider, model_name):
+def _compose(root, provider, model_name, profile=_SINGLE):
     source, staging, state = _layout(root)
     operation_permissions = PermissionManager(mode="assist")
     # Only private application bookkeeping in this dedicated run directory;
@@ -141,19 +188,21 @@ def _compose(root, provider, model_name):
             raise StagedVerificationError("No dispatch-bound staged patch is available.")
         return agent.read_artifact_bytes(task_id)
 
-    verifier = StagedPatchVerifier(manager, read_patch, {_CHECK: lambda patch: patch == _EXPECTED})
-    return DevelopmentWorkflow(coordinator, verifier, read_patch, _CHECK), orchestrator
+    expected = profile.expected_patch
+    verifier = StagedPatchVerifier(manager, read_patch, {profile.check_id: lambda patch: patch == expected})
+    return DevelopmentWorkflow(coordinator, verifier, read_patch, profile.check_id), orchestrator
 
 
-def _create_run(path):
+def _create_run(path, profile):
     root = (path.expanduser().absolute() if path is not None
             else Path(tempfile.mkdtemp(prefix="aaran-development-")).resolve())
     if path is not None:
         root.mkdir()  # Refuse all existing directories, including existing projects.
     source, _, _ = _layout(root)
     source.mkdir()
-    (source / "message.txt").write_bytes(b"original\n")
-    (root / "pilot.txt").write_text(_MARKER, encoding="utf-8")
+    for name, before, _ in profile.changes:
+        (source / name).write_bytes(before.encode("ascii"))
+    (root / "pilot.txt").write_text(profile.marker, encoding="utf-8")
     return root
 
 
@@ -163,31 +212,31 @@ def _approval(workflow, plan_id):
     return serialized_input("Approve this plan for staging only? (y/n): ").strip().lower() == "y"
 
 
-def _present(workflow, plan_id):
+def _present(workflow, plan_id, profile):
     result = workflow.inspect(plan_id)
     print(json.dumps(result, indent=2))
     if result["ready_for_human_approval"]:
         print("Verified proposal for human approval (not applied):")
         # The only permitted output for this pilot is the fixed ASCII patch.
         data = workflow.preview(plan_id)
-        if data != _EXPECTED:
+        if data != profile.expected_patch:
             raise TaskOrchestrationError("Unexpected patch when presenting the verified proposal.")
         print(data.decode("ascii"), end="")
     return result
 
 
-async def _run(workflow, objective):
-    context = {"scope": "synthetic text fixture only", "policy": _POLICY,
+async def _run(workflow, objective, profile):
+    context = {"scope": "synthetic text fixture only", "policy": profile.policy,
                "required_plan": "Exactly one task with the coding capability. No execution or apply."}
     plan_id = workflow.prepare(objective, context)
     print(f"Plan ID: {plan_id}", flush=True)
     result = await workflow.stage(plan_id, approved=_approval(workflow, plan_id))
-    _present(workflow, plan_id)
+    _present(workflow, plan_id, profile)
     if result["verification"] == "failed":
         correction = workflow.prepare(objective, context, corrects=plan_id)
         print(f"Correction plan ID: {correction}", flush=True)
         await workflow.stage(correction, approved=_approval(workflow, correction))
-        result = _present(workflow, correction)
+        result = _present(workflow, correction, profile)
     return 0 if result["ready_for_human_approval"] else 1
 
 
@@ -196,6 +245,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="plan, stage, verify, and review a synthetic change")
     run.add_argument("objective")
+    run.add_argument("--fixture-profile", choices=sorted(_PROFILES), default="message")
     run.add_argument("--run-dir", type=Path, help="a directory that does not yet exist")
     run.add_argument("--ollama-model", metavar="INSTALLED_TAG",
                      help="opt in to a model already installed in the local Ollama service")
@@ -207,25 +257,31 @@ def main(argv=None):
     args = parser.parse_args(argv)
     orchestrator = None
     try:
-        provider, model = _ScriptedProvider(), "offline-fixture"
+        model = "offline-fixture"
         if args.command == "run":
+            profile = _PROFILES[args.fixture_profile]
+            provider = _ScriptedProvider(profile)
             if args.ollama_model:
                 # Provider-specific composition only; the workflow is unchanged.
                 provider = _ollama_provider()
                 model = args.ollama_model
-            root = _create_run(args.run_dir)
+            root = _create_run(args.run_dir, profile)
             print(f"Run directory: {root}", flush=True)
         else:
             root = args.run_dir.expanduser().resolve()
             marker = root / "pilot.txt"
-            if (not marker.is_file() or marker.is_symlink() or marker.stat().st_size > 128
-                    or marker.read_text(encoding="utf-8") != _MARKER):
+            if not marker.is_file() or marker.is_symlink() or marker.stat().st_size > 128:
                 raise ValueError("Not an AARAN development pilot directory.")
+            saved = marker.read_text(encoding="utf-8")
+            profile = next((item for item in _PROFILES.values() if saved == item.marker), None)
+            if profile is None:
+                raise ValueError("Unknown AARAN development fixture profile.")
+            provider = _ScriptedProvider(profile)
             if any(path.is_symlink() or path.resolve() != path for path in _layout(root)):
                 raise ValueError("Redirected pilot directories are not supported.")
-        workflow, orchestrator = _compose(root, provider, model)
+        workflow, orchestrator = _compose(root, provider, model, profile)
         if args.command == "inspect":
-            _present(workflow, args.plan_id)
+            _present(workflow, args.plan_id, profile)
             return 0
         if args.command == "recover":
             answer = serialized_input("Is the original run stopped? Mark interrupted tasks paused? (y/n): ")
@@ -234,7 +290,7 @@ def main(argv=None):
             records = orchestrator.recover_after_restart()
             print(json.dumps({task.task_id: task.status.value for task in records}, indent=2))
             return 0
-        return asyncio.run(_run(workflow, args.objective))
+        return asyncio.run(_run(workflow, args.objective, profile))
     except (EOFError, KeyboardInterrupt):
         print("Stopped. No changes were applied; use inspect to reopen saved history.", file=sys.stderr)
         return 2
