@@ -146,6 +146,57 @@ class TaskOrchestrationTests(unittest.TestCase):
         self.assertEqual(restored.metadata["orchestration_state"], "interrupted_restart")
         self.assertEqual(restored.context["requirements"], ["one"])
 
+    def test_recovered_task_does_not_reuse_prior_dispatch_approval(self):
+        class ResumeRecorder(RecordingAgent):
+            def __init__(self):
+                super().__init__()
+                self.resumes = []
+
+            def resume(self, task_id):
+                self.resumes.append(task_id)
+                return super().resume(task_id)
+
+        agent = ResumeRecorder()
+        self.adapters["recorder"] = agent
+        task = self.orchestrator.create_task("Recover an interrupted development task", "recorder")
+        task.status = TaskStatus.RUNNING
+        task.approvals.append(Approval("agent_task", "recorder", True))
+        task.agent_runs.append({
+            "dispatch_id": "before-restart", "agent_id": "recorder", "status": "running",
+        })
+        self.manager.save_managed_task(task)
+
+        root = Path(self.tempdir.name)
+        manager = TaskManager(
+            TaskRepository(root), permission_manager=self.permissions,
+            authorization_root=root, legacy_projection=False,
+        )
+        decision = ApprovalStub({"agent_task": False})
+        restarted = AgentTaskOrchestrator(manager, self.registry, decision)
+        self.addCleanup(restarted.close)
+        restored = restarted.recover_after_restart()
+        self.assertEqual([entry.task_id for entry in restored], [task.task_id])
+        self.assertEqual(restored[0].status, TaskStatus.PAUSED)
+        self.assertEqual(decision.calls, [])
+        self.assertEqual(agent.resumes, [])
+        self.assertEqual(agent.requests, [])
+
+        denied = asyncio.run(restarted.resume_task(task.task_id, timeout_seconds=5))
+        self.assertEqual(denied.status, TaskStatus.AWAITING_APPROVAL)
+        self.assertEqual(agent.resumes, [])
+        self.assertEqual(len(denied.agent_runs), 1)
+        self.assertEqual(denied.agent_runs[0]["status"], "interrupted_restart")
+
+        decision.decisions["agent_task"] = True
+        asyncio.run(restarted.resume_task(task.task_id, timeout_seconds=5))
+        saved = manager.load_managed_task(task.task_id)
+        self.assertEqual(saved.status, TaskStatus.COMPLETED)
+        self.assertEqual(agent.resumes, [task.task_id])
+        self.assertEqual(agent.requests, [])
+        self.assertEqual([run["status"] for run in saved.agent_runs], ["interrupted_restart", "completed"])
+        self.assertEqual([a.approved for a in saved.approvals if a.action == "agent_task"],
+                         [True, False, True])
+
     def test_async_dispatch_persists_progress_result_and_artifacts(self):
         artifact = AgentArtifact("report", "text", metadata={"section": "summary"})
         adapter = RecordingAgent(artifacts=(artifact,))
