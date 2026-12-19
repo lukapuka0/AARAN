@@ -134,3 +134,29 @@ class DevelopmentCLITests(unittest.TestCase):
             response.json.return_value = {"cloud": {"disabled": True}}
             cli._require_offline_server()
             probe.assert_called_with("http://127.0.0.1:11434/api/status", **args)
+
+    def test_paired_profile_requires_complete_patch_and_reopens_same_profile(self):
+        code, output, errors, prompt = self.invoke(
+            ["run", "Synchronize both fixture files", "--fixture-profile", "paired",
+             "--run-dir", str(self.root)], "y" * 7,
+        )
+        self.assertEqual((code, errors, prompt.call_count), (0, "", 7))
+        self.assertIn('"verification": "failed"', output)
+        first, correction = re.findall(r"[Pp]lan ID: ([a-f0-9-]+)", output)
+        self.assertNotEqual(first, correction)
+        _, reopened, _, _ = self.invoke(["inspect", str(self.root), correction])
+        self.assertIn('"ready_for_human_approval": true', reopened)
+        self.assertIn("+++ b/message.txt", reopened)
+        self.assertIn("+++ b/status.txt", reopened)
+        self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
+        self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
+
+    def test_paired_profile_denial_of_second_write_keeps_correction_unready(self):
+        code, output, errors, prompt = self.invoke(
+            ["run", "Synchronize both fixture files", "--fixture-profile", "paired",
+             "--run-dir", str(self.root)], "yyyyyyn",
+        )
+        self.assertEqual((code, errors, prompt.call_count), (1, "", 7))
+        self.assertNotIn("Verified proposal for human approval", output)
+        self.assertEqual(output.count("Correction plan ID:"), 1)
+        self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
