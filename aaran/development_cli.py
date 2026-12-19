@@ -258,15 +258,17 @@ def _approval(workflow, plan_id):
     return serialized_input("Approve this plan for staging only? (y/n): ").strip().lower() == "y"
 
 
-def _present(workflow, plan_id, profile):
+def _present(workflow, plan_id, profile, *, json_only=False):
     result = workflow.inspect(plan_id)
-    print(json.dumps(result, indent=2))
+    data = None
     if result["ready_for_human_approval"]:
-        print("Verified proposal for human approval (not applied):")
         # The only permitted output for this pilot is the fixed ASCII patch.
         data = workflow.preview(plan_id)
         if data != profile.expected_patch:
             raise TaskOrchestrationError("Unexpected patch when presenting the verified proposal.")
+    print(json.dumps(result, indent=2))
+    if data is not None and not json_only:
+        print("Verified proposal for human approval (not applied):")
         print(data.decode("ascii"), end="")
     return result
 
@@ -300,6 +302,7 @@ def main(argv=None):
     inspect = sub.add_parser("inspect", help="reopen a plan without inference or dispatch")
     inspect.add_argument("run_dir", type=Path)
     inspect.add_argument("plan_id")
+    inspect.add_argument("--json", action="store_true", help="emit only JSON after rechecking the saved proposal")
     history = sub.add_parser("history", help="list saved plan IDs and correction links")
     history.add_argument("run_dir", type=Path)
     recover = sub.add_parser("recover", help="mark interrupted tasks paused; never rerun them")
@@ -339,7 +342,7 @@ def main(argv=None):
             provider = _ScriptedProvider(profile)
         workflow, orchestrator = _compose(root, provider, model, profile)
         if args.command == "inspect":
-            _present(workflow, args.plan_id, profile)
+            _present(workflow, args.plan_id, profile, json_only=args.json)
             return 0
         if args.command == "recover":
             answer = serialized_input("Is the original run stopped? Mark interrupted tasks paused? (y/n): ")
