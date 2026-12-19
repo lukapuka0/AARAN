@@ -175,3 +175,25 @@ class StagedPatchVerificationTests(unittest.TestCase):
         local = LocalModelAgent(object(), permissions, project, staging)
         self.assertTrue(local.read_artifact_bytes(self.task_id).endswith(b"-old\r\n+ready\n"))
         self.assertTrue(local.read_artifact(self.task_id).endswith("-old\n+ready\n"))
+
+    def test_unterminated_lines_do_not_join_hunks_or_other_files(self):
+        project = self.root / "source"
+        project.mkdir()
+        (project / "a.txt").write_bytes(b"old")
+        (project / "b.txt").write_bytes(b"before\n")
+        (project / "c.txt").write_bytes("old\u2028line\n".encode("utf-8"))
+        staging = self.root / "staging"
+        permissions = PermissionManager(mode="autonomous")
+        workspace = TaskWorkspace.create_or_open(self.task_id, project, staging, permissions)
+        workspace.write_file("a.txt", "new")
+        workspace.write_file("b.txt", "after")
+        workspace.write_file("c.txt", "new\u2028line\n")
+        _, files = workspace.create_change_set()
+        adapter = LocalModelAgent(object(), permissions, project, staging)
+        diff = adapter.read_artifact_bytes(self.task_id)
+        self.assertEqual(files, ("a.txt", "b.txt", "c.txt"))
+        self.assertIn(b"-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n--- a/b.txt\n", diff)
+        self.assertIn(b"-before\n+after\n\\ No newline at end of file\n--- a/c.txt\n", diff)
+        self.assertIn("@@ -1 +1 @@\n-old\u2028line\n+new\u2028line\n".encode("utf-8"), diff)
+        self.assertEqual((project / "a.txt").read_bytes(), b"old")
+        self.assertEqual((workspace.root / "a.txt").read_bytes(), b"new")

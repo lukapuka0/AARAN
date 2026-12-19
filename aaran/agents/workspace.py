@@ -86,6 +86,15 @@ def _safe_relative(relative, allow_protected=False):
     return path
 
 
+def _lf_lines(text):
+    """Match Git's LF boundaries, even for CR or Unicode inside a line."""
+    pieces = text.split("\n")
+    lines = [piece + "\n" for piece in pieces[:-1]]
+    if pieces[-1]:
+        lines.append(pieces[-1])
+    return lines
+
+
 class TaskWorkspace:
     """An isolated project snapshot with confined, permission-checked file tools."""
 
@@ -418,13 +427,18 @@ class TaskWorkspace:
             if before == after:
                 continue
             changed.append(relative)
-            old_lines = (before or b"").decode("utf-8").splitlines(keepends=True)
-            new_lines = (after or b"").decode("utf-8").splitlines(keepends=True)
-            patch_lines.extend(difflib.unified_diff(
+            old_lines = _lf_lines((before or b"").decode("utf-8"))
+            new_lines = _lf_lines((after or b"").decode("utf-8"))
+            for line in difflib.unified_diff(
                 old_lines, new_lines,
                 fromfile=f"a/{relative}" if before is not None else "/dev/null",
                 tofile=f"b/{relative}" if after is not None else "/dev/null",
-            ))
+            ):
+                if line.endswith("\n"):
+                    patch_lines.append(line)
+                else:
+                    # Separate adjacent hunk lines without changing file bytes.
+                    patch_lines.extend((line, "\n\\ No newline at end of file\n"))
         patch_path = self.task_directory / "changes.patch"
         if _reparse(self.task_directory) or _reparse(patch_path):
             raise AgentWorkspaceError("Change-set storage was redirected.")
