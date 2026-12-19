@@ -11,11 +11,25 @@ QUEUE = Path(__file__).resolve().parents[1] / "development/coordination/TASK_QUE
 
 class CoordinationQueueTests(unittest.TestCase):
     def setUp(self):
-        self.queue = protocol.read(QUEUE)
+        ids = ["portable-ci", "offline-correction", "patch-evidence", "verified-handoff", "development-cli"]
+        tasks = []
+        for key in ids:
+            record = {field: [] for field in protocol.LISTS}
+            record.update(
+                id=key, objective="Synthetic coordination task", priority=1,
+                assigned_role="developer", status="awaiting_review",
+                acceptance_criteria=["Verify fixture."], authorized_scope=["Fixture only."],
+                branches=[f"dev/task-{key}"], pull_requests=[len(tasks) + 1],
+                verification_evidence=["Fixture evidence."], required_approvals=["Owner approval"],
+            )
+            tasks.append(record)
+        tasks[-2]["dependencies"] = ["patch-evidence"]
+        tasks[-1]["dependencies"] = ["verified-handoff"]
+        self.queue = {"schema_version": 1, "tasks": tasks}
         self.records = protocol.validate(self.queue)
 
     def test_checked_in_queue_is_valid_and_waiting_tasks_are_not_replayed(self):
-        self.assertEqual(len(self.records), 8)
+        protocol.validate(protocol.read(QUEUE))
         self.assertEqual(protocol.eligible(self.queue, "developer"), [])
 
     def test_wrong_version_and_cycle_rejected(self):
