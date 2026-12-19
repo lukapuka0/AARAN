@@ -16,15 +16,18 @@ and a link to the failed plan. The exact passing diff is presented for
 human approval; the CLI has no command to apply it.
 
 ```text
+python -B -m aaran.development_cli history my-pilot-run
 python -B -m aaran.development_cli inspect my-pilot-run PLAN_ID
 python -B -m aaran.development_cli recover my-pilot-run
 ```
 
-Use the printed initial or correction plan ID. Inspection makes no model
-call and rechecks whether the review still matches the exact patch. Only
-use recovery after the original process stops. It marks interrupted
-tasks paused, keeps history and staged output, and never retries or
-reuses a prior approval. This pilot does not yet resume a partially
+Use the initial or correction plan ID printed by the run or recovered with
+`history`. History lists saved plan states and correction links without model
+calls or writes. It does not revalidate the proposed change; use `inspect` for
+that. Inspection makes no model call and rechecks whether the review still
+matches the exact patch. Only use recovery after the original process
+stops. It marks interrupted tasks paused, keeps history and staged output,
+and never retries or reuses a prior approval. This pilot does not yet resume a partially
 finished candidate; start a fresh run if one was interrupted.
 
 ## Real local model, same workflow

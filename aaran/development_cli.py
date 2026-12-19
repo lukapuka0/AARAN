@@ -162,15 +162,35 @@ def _layout(root):
     return root / "project", root / "agent-workspaces", root / "state"
 
 
+def _state_manager(state):
+    # Only private application bookkeeping in this dedicated run directory.
+    # The agent cannot access this manager or write to task history.
+    state_permissions = PermissionManager(mode="autonomous")
+    return TaskManager(TaskRepository(state), permission_manager=state_permissions,
+                       authorization_root=state, legacy_projection=False)
+
+
+def _history(root):
+    manager = _state_manager(_layout(root)[2])
+    records = []
+    for record in manager.list_tasks():
+        progress = record.metadata.get(DevelopmentWorkflow.KEY)
+        if not isinstance(progress, dict) or not isinstance(record.metadata.get("implementation_plan"), dict):
+            continue
+        records.append({
+            "plan_id": record.task_id,
+            "plan_state": record.metadata.get("plan_state"),
+            "corrects": progress.get("corrects"),
+            "correction_plan_id": progress.get("correction_plan_id"),
+        })
+    return records
+
+
 def _compose(root, provider, model_name, profile=_SINGLE):
     source, staging, state = _layout(root)
     operation_permissions = PermissionManager(mode="assist")
-    # Only private application bookkeeping in this dedicated run directory;
-    # the agent cannot see/import this manager or write to task history.
-    state_permissions = PermissionManager(mode="autonomous")
     router = _router(provider, model_name, operation_permissions)
-    manager = TaskManager(TaskRepository(state), permission_manager=state_permissions,
-                          authorization_root=state, legacy_projection=False)
+    manager = _state_manager(state)
     agent = LocalModelAgent(router, operation_permissions, source, staging)
     agents = AgentAdapterRegistry()
     agents.register(agent.agent_id, lambda: agent)
@@ -252,6 +272,8 @@ def main(argv=None):
     inspect = sub.add_parser("inspect", help="reopen a plan without inference or dispatch")
     inspect.add_argument("run_dir", type=Path)
     inspect.add_argument("plan_id")
+    history = sub.add_parser("history", help="list saved plan IDs and correction links")
+    history.add_argument("run_dir", type=Path)
     recover = sub.add_parser("recover", help="mark interrupted tasks paused; never rerun them")
     recover.add_argument("run_dir", type=Path)
     args = parser.parse_args(argv)
@@ -276,9 +298,13 @@ def main(argv=None):
             profile = next((item for item in _PROFILES.values() if saved == item.marker), None)
             if profile is None:
                 raise ValueError("Unknown AARAN development fixture profile.")
-            provider = _ScriptedProvider(profile)
             if any(path.is_symlink() or path.resolve() != path for path in _layout(root)):
                 raise ValueError("Redirected pilot directories are not supported.")
+        if args.command == "history":
+            print(json.dumps(_history(root), indent=2))
+            return 0
+        if args.command != "run":
+            provider = _ScriptedProvider(profile)
         workflow, orchestrator = _compose(root, provider, model, profile)
         if args.command == "inspect":
             _present(workflow, args.plan_id, profile)

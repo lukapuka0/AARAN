@@ -52,6 +52,31 @@ class DevelopmentCLITests(unittest.TestCase):
         self.assertIn('"verification": "stale"', stale)
         self.assertNotIn("Verified proposal for human approval", stale)
 
+    def test_history_after_restart_lists_only_plans_and_correction_links(self):
+        code, output, errors, _ = self.run_demo("y" * 6)
+        self.assertEqual((code, errors), (0, ""))
+        initial, correction = re.findall(r"[Pp]lan ID: ([a-f0-9-]+)", output)
+
+        def snapshot():
+            return {path.relative_to(self.root): path.read_bytes()
+                    for path in self.root.rglob("*") if path.is_file()}
+
+        before = snapshot()
+        with patch.object(cli, "_compose", side_effect=AssertionError("history dispatched")):
+            code, history, errors, prompt = self.invoke(["history", str(self.root)])
+        self.assertEqual((code, errors, prompt.call_count), (0, "", 0))
+        by_id = {row["plan_id"]: row for row in json.loads(history)}
+        self.assertEqual(set(by_id), {initial, correction})
+        self.assertEqual(by_id[initial]["correction_plan_id"], correction)
+        self.assertEqual(by_id[correction]["corrects"], initial)
+        self.assertNotIn("ready_for_human_approval", history)
+        self.assertEqual(snapshot(), before)
+
+    def test_history_refuses_unknown_directory_without_creating_it(self):
+        code, output, _, prompt = self.invoke(["history", str(self.root)])
+        self.assertEqual((code, output, prompt.call_count), (2, "", 0))
+        self.assertFalse(self.root.exists())
+
     def test_declining_plan_never_creates_staging_workspace(self):
         code, message, errors, prompt = self.run_demo("n")
         self.assertEqual((code, errors, prompt.call_count), (1, "", 1))
