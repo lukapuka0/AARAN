@@ -249,6 +249,7 @@ class TaskWorkspace:
         if _reparse(baseline_root) or _reparse(working_root) or not baseline_root.is_dir() or not working_root.is_dir():
             raise AgentWorkspaceError("Existing task workspace is incomplete or redirected.")
         baseline = {}
+        total = 0
         for current, dirnames, filenames in os.walk(baseline_root, topdown=True, followlinks=False):
             current_path = Path(current)
             for dirname in dirnames:
@@ -259,7 +260,15 @@ class TaskWorkspace:
                 if _reparse(item) or not item.is_file():
                     raise AgentWorkspaceError("Task baseline contains an unsupported file.")
                 relative = item.relative_to(baseline_root).as_posix()
-                baseline[relative] = item.read_bytes()
+                if len(baseline) >= _MAX_FILES:
+                    raise AgentWorkspaceError("Saved baseline exceeds the workspace snapshot file limit.")
+                budget = min(_MAX_FILE_BYTES, _MAX_TREE_BYTES - total)
+                with item.open("rb") as handle:
+                    content = handle.read(budget + 1)
+                if len(content) > budget:
+                    raise AgentWorkspaceError("Saved baseline exceeds the workspace snapshot byte limit.")
+                total += len(content)
+                baseline[relative] = content
         return cls(task_directory, source, working_root, baseline, permissions, task_directory.name, on_permission_event)
 
     def resolve(self, relative, operation, authorize=True):
