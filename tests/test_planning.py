@@ -112,6 +112,30 @@ class PlanningContractTests(unittest.TestCase):
         self.assertEqual(router.requests[0].tools, [])
         self.assertTrue(router.requests[0].sensitive)
 
+    def test_ambiguous_or_nonfinite_planning_json_requires_clean_local_retry(self):
+        accepted = plan_json()
+        bad_responses = (
+            accepted.replace('"task_id": "design"', '"task_id": "ignored", "task_id": "design"'),
+            accepted.replace('"relevant_context": {}', '"relevant_context": {"value": NaN}'),
+            accepted.replace('"relevant_context": {}', '"relevant_context": {"value": 1e9999}'),
+        )
+        for bad in bad_responses:
+            with self.subTest(response=bad):
+                router = FakeRouter([bad, accepted])
+                plan = PlanningService(router, local_repair=True).create_plan("Implement a safe feature")
+                self.assertEqual(plan.relevant_context, {})
+                self.assertEqual(len(router.requests), 2)
+                self.assertTrue(all(req.required_data_boundary == "local" for req in router.requests))
+                self.assertEqual(router.requests[1].messages[1], router.requests[0].messages[1])
+                self.assertIn("previous response was unusable", router.requests[1].messages[0]["content"])
+                self.assertNotIn(bad, router.requests[1].messages[0]["content"])
+
+    def test_conflicting_review_status_is_not_accepted(self):
+        router = FakeRouter(['{"overall_status":"incomplete","overall_status":"complete"}'])
+        service = PlanningService(router)
+        with self.assertRaisesRegex(PlanValidationError, "review: invalid_json"):
+            service.review(ImplementationPlan.from_dict(json.loads(plan_json())), [])
+
     def test_provider_failure_is_reported_without_creating_a_plan(self):
         service = PlanningService(FakeRouter([ModelProviderError("fake", "offline")]))
         with self.assertRaises(ModelProviderError):
