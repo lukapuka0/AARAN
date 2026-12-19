@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aaran.models.contracts import (
     ModelPermissionDenied,
@@ -15,8 +15,11 @@ from aaran.models.contracts import (
     ModelResponse,
     ModelSelectionError,
     ModelUsage,
+    ProviderCapabilities,
+    ProviderRegistrationError,
 )
 from aaran.models.providers import AnthropicProvider, GoogleGeminiProvider, OllamaProvider, OpenAIProvider
+from aaran.models.factory import ProviderAdapterRegistry, build_providers
 from aaran.models.registry import ModelRegistry, ModelSpec, ProviderSpec
 from aaran.models.router import ModelRouter, ModelSelectionSettings
 from aaran.models.usage import UsageTracker
@@ -37,6 +40,10 @@ class FakeTransport:
 
 
 class FakeProvider:
+    capabilities = ProviderCapabilities(frozenset({
+        "chat", "tool_calling", "json_output", "planning", "coding", "reasoning", "research",
+    }))
+
     def __init__(self, provider_id, response=None, error=None, available=True):
         self.provider_id = provider_id
         self.response = response or ModelResponse("ok", provider_id, "fake-model")
@@ -72,6 +79,24 @@ def model_fixture():
 
 
 class ProviderAdapterTests(unittest.TestCase):
+    def test_all_builtin_adapters_report_common_and_namespaced_capabilities(self):
+        adapters = {
+            "ollama": OllamaProvider(SimpleNamespace()),
+            "openai": OpenAIProvider(transport=FakeTransport()),
+            "anthropic": AnthropicProvider(transport=FakeTransport()),
+            "google": GoogleGeminiProvider(transport=FakeTransport()),
+        }
+        self.assertTrue(adapters["ollama"].capabilities.supports({"chat", "json_output", "tool_calling"}))
+        self.assertFalse(adapters["openai"].capabilities.supports({"tool_calling"}))
+        self.assertFalse(adapters["anthropic"].capabilities.supports({"tool_calling"}))
+        self.assertFalse(adapters["google"].capabilities.supports({"tool_calling"}))
+        self.assertEqual(adapters["openai"].capabilities.extensions["openai"]["api"], "responses")
+        self.assertEqual(adapters["anthropic"].capabilities.extensions["anthropic"]["api"], "messages")
+        self.assertEqual(adapters["google"].capabilities.extensions["google"]["api"], "generateContent")
+        workspace = Path(__file__).resolve().parents[1]
+        registry = ModelRegistry.from_file(workspace / "config" / "model_registry.json")
+        registry.validate_provider_capabilities(adapters)
+
     def test_openai_responses_adapter_builds_request_and_reads_usage(self):
         transport = FakeTransport({"output_text": "hello", "usage": {"input_tokens": 11, "output_tokens": 5}})
         provider = OpenAIProvider(transport=transport)
@@ -143,17 +168,68 @@ class ProviderAdapterTests(unittest.TestCase):
         )
         client = SimpleNamespace(
             list=lambda: SimpleNamespace(models=[SimpleNamespace(name="qwen3.5:9b", model="qwen3.5:9b")]),
-            chat=lambda **kwargs: SimpleNamespace(message=message, prompt_eval_count=9, eval_count=2),
+            chat=Mock(return_value=SimpleNamespace(message=message, prompt_eval_count=9, eval_count=2)),
         )
         provider = OllamaProvider(client)
         spec = ModelSpec("qwen", "ollama", "qwen3.5:9b", frozenset({"chat", "tool_calling"}))
-        request = ModelRequest([{"role": "user", "content": "read a file"}], tools=[lambda: None])
+        request = ModelRequest([{"role": "user", "content": "read a file"}], tools=[lambda: None], json_mode=True)
         self.assertTrue(provider.is_available(spec))
         response = provider.generate(spec, request)
         self.assertEqual(response.tool_calls[0].name, "read_file")
         self.assertEqual(response.tool_calls[0].arguments, {"filename": "a.txt"})
         self.assertEqual(response.raw_message, message)
         self.assertEqual(response.usage.input_tokens, 9)
+        self.assertEqual(client.chat.call_args.kwargs["format"], "json")
+
+    def test_ollama_rejects_malformed_response_structures_without_echoing_content(self):
+        from types import SimpleNamespace
+
+        spec = ModelSpec("qwen", "ollama", "qwen3.5:9b", frozenset({"chat", "tool_calling"}))
+        request = ModelRequest([{"role": "user", "content": "test"}], tools=[{"type": "function"}])
+        malformed_messages = (
+            SimpleNamespace(message=None),
+            SimpleNamespace(message=SimpleNamespace(content={"secret": "never-print-this"}, tool_calls=[])),
+            SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+                SimpleNamespace(function=SimpleNamespace(name="write_file", arguments="never-print-this"))
+            ])),
+        )
+        for malformed in malformed_messages:
+            with self.subTest(message=malformed.message):
+                provider = OllamaProvider(SimpleNamespace(chat=lambda **_kwargs: malformed))
+                with self.assertRaises(ModelProviderError) as raised:
+                    provider.generate(spec, request)
+                self.assertNotIn("never-print-this", str(raised.exception))
+
+    def test_ollama_accepts_documented_mapping_response_shape(self):
+        spec = ModelSpec("qwen", "ollama", "qwen3.5:9b", frozenset({"chat", "tool_calling"}))
+        payload = {
+            "message": {
+                "content": "",
+                "tool_calls": [{"function": {"name": "read_file", "arguments": {"path": "readme.txt"}}}],
+            },
+            "prompt_eval_count": 3,
+            "eval_count": 1,
+        }
+        provider = OllamaProvider(SimpleNamespace(chat=lambda **_kwargs: payload))
+
+        response = provider.generate(spec, ModelRequest([{"role": "user", "content": "read"}], tools=[{}]))
+
+        self.assertEqual(response.tool_calls[0].name, "read_file")
+        self.assertEqual(response.tool_calls[0].arguments, {"path": "readme.txt"})
+        self.assertEqual(response.usage.input_tokens, 3)
+
+    def test_ollama_default_endpoint_is_explicit_loopback_and_remote_hosts_are_rejected(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        client_factory = Mock()
+        fake_ollama = SimpleNamespace(Client=client_factory)
+        with patch.dict(os.environ, {"OLLAMA_HOST": "https://remote.example"}), patch.dict("sys.modules", {"ollama": fake_ollama}):
+            OllamaProvider()
+        self.assertEqual(client_factory.call_args.kwargs["host"], "http://127.0.0.1:11434")
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            OllamaProvider(host="https://remote.example")
 
 
 class ModelRoutingTests(unittest.TestCase):
@@ -193,6 +269,29 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertNotIn("cloud-a", {item.model_id for item in self.router.select_candidates(ModelRequest([]))})
         self.registry.set_provider_enabled("cloud_b", False)
         self.assertNotIn("cloud-b", {item.model_id for item in self.router.select_candidates(ModelRequest([]))})
+
+    def test_request_data_boundary_forces_local_routing_without_global_settings_change(self):
+        self.settings.local_only = False
+        self.settings.cloud_enabled = True
+        request = ModelRequest(
+            [{"role": "user", "content": "private local work"}],
+            required_data_boundary="local",
+            sensitive=True,
+        )
+        self.assertEqual(
+            {item.provider_id for item in self.router.select_candidates(request)},
+            {"local"},
+        )
+        self.assertFalse(self.settings.local_only)
+        self.assertTrue(self.settings.cloud_enabled)
+
+    def test_data_boundary_rejects_unknown_values_and_blocks_manual_cloud_override(self):
+        with self.assertRaisesRegex(ValueError, "required_data_boundary"):
+            ModelRequest([], required_data_boundary="internet")
+        self.settings.selection_mode = "manual"
+        self.settings.selected_model_id = "cloud-a"
+        with self.assertRaises(ModelSelectionError):
+            self.router.select_candidates(ModelRequest([], required_data_boundary="local"))
 
     def test_sensitive_cloud_send_requires_central_approval_and_falls_back_local(self):
         with patch("builtins.input", return_value="n") as prompt:
@@ -283,6 +382,119 @@ class ModelRoutingTests(unittest.TestCase):
 
 
 class RegistryAndAgentConfigurationTests(unittest.TestCase):
+    def test_registered_provider_can_be_built_without_factory_changes(self):
+        registry = ModelRegistry(
+            [ProviderSpec("new_local", "independent", True, True)],
+            [ModelSpec("new-model", "new_local", "fake-v1", frozenset({"chat"}))],
+            "new-model",
+        )
+        adapters = ProviderAdapterRegistry()
+        adapters.register("independent", lambda spec: FakeProvider(spec.provider_id))
+        built = build_providers(registry, adapter_registry=adapters)
+        self.assertIn("new_local", built)
+        self.assertEqual(
+            ModelRouter(registry, built, PermissionManager(mode="assist")).complete(
+                ModelRequest([{"role": "user", "content": "hello"}], sensitive=False)
+            ).provider_id,
+            "new_local",
+        )
+
+    def test_installed_entry_point_registers_provider_without_factory_changes(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        registry = ModelRegistry(
+            [ProviderSpec("plugin_local", "plugin_adapter", True, True)],
+            [ModelSpec("plugin-model", "plugin_local", "plugin-v1", frozenset({"chat"}))],
+            "plugin-model",
+        )
+        entry_point = SimpleNamespace(
+            name="plugin_adapter",
+            load=lambda: (lambda spec: FakeProvider(spec.provider_id)),
+        )
+        discovered = SimpleNamespace(select=lambda **kwargs: [entry_point])
+        with patch("aaran.models.factory.metadata.entry_points", return_value=discovered):
+            providers = build_providers(registry, adapter_registry=ProviderAdapterRegistry())
+        router = ModelRouter(registry, providers, PermissionManager(mode="assist"))
+        self.assertEqual(
+            router.complete(ModelRequest([{"role": "user", "content": "hello"}], sensitive=False)).provider_id,
+            "plugin_local",
+        )
+
+    def test_duplicate_provider_ids_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Provider ids must be unique"):
+            ModelRegistry(
+                [ProviderSpec("same", "fake", True, True), ProviderSpec("same", "fake", True, True)],
+                [ModelSpec("model", "same", "model", frozenset({"chat"}))],
+                "model",
+            )
+
+    def test_duplicate_adapter_registration_is_rejected(self):
+        adapters = ProviderAdapterRegistry()
+        adapters.register("fake", lambda spec: FakeProvider(spec.provider_id))
+        with self.assertRaisesRegex(ProviderRegistrationError, "already registered"):
+            adapters.register("fake", lambda spec: FakeProvider(spec.provider_id))
+
+    def test_invalid_provider_configuration_is_rejected_without_echoing_values(self):
+        with self.assertRaisesRegex(ValueError, "api_key_env must be an environment variable name"):
+            ProviderSpec("bad", "fake", True, False, api_key_env="not a variable or secret")
+
+        with self.assertRaisesRegex(ValueError, "enabled/local values must be booleans"):
+            ProviderSpec("bad", "fake", "false", False)
+
+    def test_namespaced_provider_and_model_extensions_are_preserved(self):
+        provider = ProviderSpec(
+            "custom", "custom", True, True,
+            extensions={"custom": {"region": "local"}},
+        )
+        model = ModelSpec(
+            "custom-model", "custom", "m1", frozenset({"chat"}),
+            extensions={"custom": {"reasoning_mode": "deep"}},
+        )
+        registry = ModelRegistry([provider], [model], "custom-model")
+        self.assertEqual(registry.providers["custom"].extensions["custom"]["region"], "local")
+        self.assertEqual(registry.models["custom-model"].extensions["custom"]["reasoning_mode"], "deep")
+
+    def test_unknown_adapter_fails_clearly(self):
+        registry = ModelRegistry(
+            [ProviderSpec("missing", "not_installed", True, True)],
+            [ModelSpec("missing-model", "missing", "v1", frozenset({"chat"}))],
+            "missing-model",
+        )
+        with self.assertRaisesRegex(ProviderRegistrationError, "unsupported adapter"):
+            build_providers(registry, adapter_registry=ProviderAdapterRegistry())
+
+    def test_model_capabilities_must_be_supported_by_adapter(self):
+        registry = ModelRegistry(
+            [ProviderSpec("provider", "limited", True, True)],
+            [ModelSpec("model", "provider", "v1", frozenset({"chat", "tool_calling"}))],
+            "model",
+        )
+
+        class LimitedProvider(FakeProvider):
+            capabilities = ProviderCapabilities(frozenset({"chat"}))
+
+        adapters = ProviderAdapterRegistry()
+        adapters.register("limited", lambda spec: LimitedProvider(spec.provider_id))
+        with self.assertRaisesRegex(ProviderRegistrationError, "unsupported by adapter"):
+            build_providers(registry, adapter_registry=adapters)
+
+    def test_unsupported_request_is_rejected_before_provider_call(self):
+        class ChatOnlyProvider(FakeProvider):
+            capabilities = ProviderCapabilities(frozenset({"chat"}))
+        provider = ChatOnlyProvider("local")
+        registry = ModelRegistry(
+            [ProviderSpec("local", "fake", True, True)],
+            [ModelSpec("m", "local", "m", frozenset({"chat"}))],
+            "m",
+        )
+        router = ModelRouter(registry, {"local": provider}, PermissionManager(mode="assist"))
+        with self.assertRaises(ModelSelectionError):
+            router.complete(
+                ModelRequest([{"role": "user", "content": "use tool"}], tools=[{"name": "tool"}])
+            )
+        self.assertEqual(provider.calls, 0)
+
     def test_workspace_registry_has_local_and_disabled_cloud_providers(self):
         workspace = Path(__file__).resolve().parents[1]
         registry = ModelRegistry.from_file(workspace / "config" / "model_registry.json")

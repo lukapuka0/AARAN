@@ -1,11 +1,15 @@
 """Anthropic Messages API adapter (text and JSON-prompt output)."""
 
-from aaran.models.contracts import ModelProviderError, ModelResponse, ModelUsage
+from aaran.models.contracts import ModelProviderError, ModelResponse, ModelUsage, ProviderCapabilities
 from .base import JsonHttpTransport, ModelProvider, get_api_key, plain_messages, usage_tokens
 
 
 class AnthropicProvider(ModelProvider):
     provider_id = "anthropic"
+    capabilities = ProviderCapabilities(
+        frozenset({"chat", "json_output", "planning", "coding", "reasoning", "research"}),
+        {"anthropic": {"api": "messages", "tool_calling": False}},
+    )
 
     def __init__(self, api_key_env="ANTHROPIC_API_KEY", base_url="https://api.anthropic.com", api_version="2023-06-01", transport=None):
         self.api_key_env = api_key_env

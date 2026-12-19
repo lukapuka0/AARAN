@@ -1,7 +1,37 @@
 """Provider-neutral model request and response contracts."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
+
+
+# Capabilities which describe the adapter protocol itself. Other capability
+# names may describe what a particular model is suitable for (coding, research,
+# reasoning, and so on); those remain model metadata.
+PROVIDER_API_CAPABILITIES = frozenset({"chat", "json_output", "tool_calling"})
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    """Common adapter features plus provider-specific namespaced metadata."""
+
+    supported: frozenset[str]
+    extensions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    def __post_init__(self):
+        supported = frozenset(self.supported)
+        if any(not isinstance(item, str) or not item.strip() for item in supported):
+            raise ValueError("Provider capability names must be non-empty strings.")
+        if not isinstance(self.extensions, Mapping):
+            raise ValueError("Provider capability extensions must be a namespace mapping.")
+        for namespace, values in self.extensions.items():
+            if not isinstance(namespace, str) or not namespace.strip() or "." in namespace:
+                raise ValueError("Provider capability extension namespaces must be non-empty names.")
+            if not isinstance(values, Mapping):
+                raise ValueError("Each provider capability extension must be a mapping.")
+        object.__setattr__(self, "supported", supported)
+
+    def supports(self, required):
+        return frozenset(required).issubset(self.supported)
 
 
 @dataclass(frozen=True)
@@ -15,6 +45,11 @@ class ModelRequest:
     timeout_seconds: float = 60.0
     max_output_tokens: int = 1024
     tools: list[Any] = field(default_factory=list)
+    required_data_boundary: str | None = None
+
+    def __post_init__(self):
+        if self.required_data_boundary not in {None, "local", "remote"}:
+            raise ValueError("required_data_boundary must be 'local', 'remote', or None.")
 
 
 @dataclass
@@ -52,6 +87,10 @@ class ModelProviderError(ModelError):
         self.provider_id = provider_id
         self.retryable = retryable
         self.status_code = status_code
+
+
+class ProviderRegistrationError(ModelError):
+    """A provider adapter could not be registered or initialized safely."""
 
 
 class ModelSelectionError(ModelError):

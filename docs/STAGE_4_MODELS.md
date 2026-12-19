@@ -6,6 +6,12 @@
   usage, tool-call records, and routing errors.
 - `aaran/models/providers/` contains an abstract provider contract plus
   Ollama, OpenAI, Anthropic, and Google Gemini adapters.
+- `ProviderCapabilities` declares the common features each adapter supports
+  and carries provider-specific capability metadata in a namespace.
+- `ProviderAdapterRegistry` constructs built-in adapters and discovers
+  configured extension adapters through the `aaran.model_providers` Python
+  entry-point group. An entry point is named with its adapter ID and loads a
+  factory that accepts a `ProviderSpec` and returns a provider adapter.
 - `aaran/models/registry.py` loads provider and model metadata from
   `config/model_registry.json`: provider/model enablement, local/cloud class,
   capabilities, availability, context size, task types, quality/speed scores,
@@ -25,6 +31,24 @@ plus a small configured provider preference. Quality and speed are human
 configuration values, not benchmark measurements. Missing cost metadata is
 treated as unknown and cannot give the model the same cost advantage as a
 known low rate.
+
+## Provider extension contract
+
+New provider packages can register an `aaran.model_providers` entry point
+without adding a branch to AARAN's provider factory. Their factory receives
+the configured `ProviderSpec`; adapters must implement `is_available` and
+`generate`, and expose `ProviderCapabilities`. Configuration references the
+adapter ID in the provider entry. Registry construction rejects duplicate
+provider/model IDs, malformed provider settings, unsupported adapters, and
+model capabilities that exceed the adapter declaration. Runtime routing also
+checks the request (including JSON and tool requirements) before calling an
+adapter.
+
+Extension packages execute as trusted Python code inside AARAN's process and
+must therefore be reviewed and installed deliberately. Provider credentials
+remain referenced by environment-variable **name** in configuration; they
+must not be placed in extension metadata or logs. Provider-specific metadata
+belongs under a namespace, for example `extensions: {"openai": {...}}`.
 
 ## Defaults and user controls
 

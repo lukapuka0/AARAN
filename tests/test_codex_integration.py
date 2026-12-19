@@ -108,8 +108,9 @@ class FakeTaskClient:
         self.started = True
         return {"name": "mock"}
 
-    def start_thread(self, cwd, sandbox, approval_policy):
+    def start_thread(self, cwd, sandbox, approval_policy, forbidden_workspace=None):
         self.thread_args = (cwd, sandbox, approval_policy)
+        self.forbidden_workspace = forbidden_workspace
         return "thread-2"
 
     def start_turn(self, thread_id, prompt):
@@ -249,20 +250,17 @@ class PermissionBridgeTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_command_requires_central_shell_approval_and_denial_is_fail_closed(self):
+    def test_command_execution_is_disabled_without_prompt(self):
         request = {"cwd": str(self.workspace), "command": ["python", "test.py"]}
-        with patch("builtins.input", return_value="n") as prompt:
+        with patch("builtins.input") as prompt:
             self.assertEqual(self.bridge.approve("item/commandExecution/requestApproval", request), {"decision": "decline"})
-        prompt.assert_called_once()
-        with patch("builtins.input", return_value="y") as prompt:
-            self.assertEqual(self.bridge.approve("item/commandExecution/requestApproval", request), {"decision": "accept"})
-        prompt.assert_called_once()
+        prompt.assert_not_called()
 
     def test_command_outside_workspace_is_denied_without_a_prompt(self):
         request = {"cwd": str(self.workspace.parent), "command": "python test.py"}
         with patch("builtins.input", side_effect=["n"]) as prompt:
             self.assertEqual(self.bridge.approve("item/commandExecution/requestApproval", request), {"decision": "decline"})
-        prompt.assert_called_once()
+        prompt.assert_not_called()
 
     def test_file_write_uses_central_permission_manager(self):
         request = {"changes": [{"path": "new.py", "kind": "update", "diff": "@@ -0,0 +1 @@\n+hello"}]}
@@ -308,7 +306,7 @@ class PermissionBridgeTests(unittest.TestCase):
         outside = {"changes": [{"path": str(self.workspace.parent / "private.txt"), "kind": "update", "diff": "+secret"}]}
         with patch("builtins.input", return_value="n") as prompt:
             self.assertEqual(self.bridge.approve("item/fileChange/requestApproval", outside), {"decision": "decline"})
-        prompt.assert_called_once()
+        prompt.assert_not_called()
 
     def test_unknown_or_malformed_approval_is_denied(self):
         self.assertEqual(self.bridge.approve("item/permissions/requestApproval", {}), {"permissions": {}, "scope": "turn"})
@@ -344,14 +342,22 @@ class PermissionBridgeTests(unittest.TestCase):
 class CodexTaskTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.workspace = Path(self.temp.name).resolve()
+        self.workspace = Path(self.temp.name).resolve() / "live"
+        self.workspace.mkdir()
+        self.state = Path(self.temp.name).resolve() / "task-state"
         self.permissions = PermissionManager(mode="assist")
-        self.repository = TaskRepository(self.workspace, self.permissions)
-        self.manager = TaskManager(self.repository)
+        self.repository = TaskRepository(self.state)
+        self.manager = TaskManager(
+            self.repository, permission_manager=self.permissions,
+            authorization_root=self.state, legacy_projection=False,
+        )
         self.client = FakeTaskClient()
         self.executor = CodexTaskExecutor(
             self.client, self.manager, self.permissions, self.workspace,
             sandbox_verified=True, authentication_approved=True,
+            workspace_parent=Path(self.temp.name) / "workers",
+            patch_backup_root=Path(self.temp.name) / "rollback",
+            patch_workflow_enabled=True,
         )
 
     def tearDown(self):
@@ -362,6 +368,43 @@ class CodexTaskTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.executor.submit_task("make a change")
         self.assertFalse(self.client.started)
+
+    def test_patch_workflow_disabled_by_default_before_any_task_record(self):
+        blocked = CodexTaskExecutor(
+            self.client, self.manager, self.permissions, self.workspace,
+            workspace_parent=Path(self.temp.name) / "workers-default",
+            patch_backup_root=Path(self.temp.name) / "rollback-default",
+        )
+        with self.assertRaisesRegex(PermissionError, "disabled"):
+            blocked.submit_task("must remain blocked")
+        self.assertFalse(self.client.started)
+        self.assertFalse((self.state / "data" / "tasks").exists())
+
+    def test_storage_overlap_is_rejected_before_task_record_or_workspace(self):
+        normal_parent = self.executor.workspace_parent
+        normal_rollback = self.executor.patch_backup_root
+        normal_state = self.repository.workspace
+        normal_state_root = self.manager.authorization_root
+        cases = (
+            ("workspace", lambda: setattr(self.executor, "workspace_parent", self.workspace / "CodexWorkspaces")),
+            ("rollback", lambda: setattr(self.executor, "patch_backup_root", self.workspace / "PatchRollback")),
+            ("task state", lambda: setattr(self.manager, "authorization_root", self.workspace / "TaskState")),
+        )
+        for label, configure in cases:
+            with self.subTest(label=label):
+                self.executor.workspace_parent = normal_parent
+                self.executor.patch_backup_root = normal_rollback
+                self.repository.workspace = normal_state
+                self.manager.authorization_root = normal_state_root
+                configure()
+                with patch("builtins.input", return_value="y"):
+                    with self.assertRaisesRegex(PermissionError, "overlaps the live project"):
+                        self.executor.submit_task("must not create project-local state")
+                self.assertFalse(self.client.started)
+                self.assertFalse((self.state / "data" / "tasks").exists())
+        self.assertFalse((self.workspace / "CodexWorkspaces").exists())
+        self.assertFalse((self.workspace / "PatchRollback").exists())
+        self.assertFalse((self.workspace / "TaskState").exists())
 
     def test_missing_auth_or_sandbox_verification_blocks_execution(self):
         self.executor.authentication_approved = False
@@ -395,6 +438,10 @@ class CodexTaskTests(unittest.TestCase):
         self.assertEqual(task.status, TaskStatus.PAUSED)
         self.assertEqual(self.repository.load(task.task_id).metadata["codex_thread_id"], "thread-2")
         self.assertEqual(self.client.thread_args[1:], ("read-only", "on-request"))
+        self.assertNotEqual(Path(self.client.thread_args[0]).resolve(), self.workspace.resolve())
+        self.assertEqual(Path(self.client.thread_args[0]).resolve().parent.parent, (Path(self.temp.name) / "workers").resolve())
+        self.assertEqual(Path(self.client.forbidden_workspace).resolve(), self.workspace.resolve())
+        self.assertTrue(self.state.exists())
         self.assertEqual(self.client.turn_args, ("thread-2", "add a feature"))
         self.assertIs(self.client.approval_handler, self.executor.approvals)
         self.assertTrue(events)

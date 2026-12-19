@@ -26,7 +26,11 @@ class TaskPersistenceTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.workspace = Path(self.temp.name).resolve()
         self.permissions = PermissionManager(mode="autonomous")
-        self.repository = TaskRepository(self.workspace, self.permissions)
+        self.repository = TaskRepository(self.workspace)
+        self.manager = TaskManager(
+            self.repository, permission_manager=self.permissions,
+            authorization_root=self.workspace,
+        )
 
     def tearDown(self):
         self.temp.cleanup()
@@ -66,15 +70,25 @@ class TaskPersistenceTests(unittest.TestCase):
     def test_repository_uses_central_permissions_for_task_files(self):
         task = self.make_task("denied_1")
         self.permissions.mode = "observe"
+        manager = TaskManager(
+            self.repository, permission_manager=self.permissions,
+            authorization_root=self.workspace, legacy_projection=False,
+        )
         with self.assertRaises(PermissionError):
-            self.repository.save(task, project_legacy=False)
+            manager.save_managed_task(task)
         self.assertFalse(self.repository.record_path("denied_1").exists())
         self.permissions.mode = "assist"
         with patch("builtins.input", return_value="n") as prompt:
             with self.assertRaises(PermissionError):
-                self.repository.save(task, project_legacy=False)
+                manager.save_managed_task(task)
         prompt.assert_called_once()
         self.assertFalse(self.repository.record_path("denied_1").exists())
+        with patch("builtins.input", return_value="y") as prompt:
+            saved = manager.save_managed_task(task)
+        prompt.assert_called_once()
+        self.assertIn(str(self.repository.record_path("denied_1").resolve()), prompt.call_args.args[0])
+        self.assertEqual(saved.revision, 1)
+        self.assertTrue(self.repository.record_path("denied_1").is_file())
 
     def test_legacy_migration_preserves_source_and_unknown_fields(self):
         legacy = {
@@ -127,7 +141,7 @@ class TaskPersistenceTests(unittest.TestCase):
     def test_resume_prepares_interrupted_task_for_fresh_approval(self):
         interrupted = self.make_task("resume_1", TaskStatus.RUNNING)
         self.repository.save(interrupted, project_legacy=False)
-        manager = TaskManager(self.repository)
+        manager = self.manager
         message = manager.resume_task("resume_1")
         self.assertIn("type approve", message.lower())
         prepared = self.repository.load("resume_1")
@@ -136,7 +150,7 @@ class TaskPersistenceTests(unittest.TestCase):
         self.assertEqual(prepared.approvals[-1].action, "resume_requested")
 
     def test_task_manager_creates_and_loads_legacy_compatible_plan(self):
-        manager = TaskManager(self.repository)
+        manager = self.manager
         response = json.dumps({"goal": "new goal", "steps": ["one", "two"]})
         with patch("builtins.input", return_value="y"):
             message = manager.create_from_response("fallback", response)
@@ -149,7 +163,7 @@ class TaskPersistenceTests(unittest.TestCase):
 
     def test_fresh_repository_recovers_persisted_task_after_restart(self):
         self.repository.save(self.make_task("restart_1", TaskStatus.PAUSED), project_legacy=False)
-        restarted = TaskRepository(self.workspace, PermissionManager(mode="assist"))
+        restarted = TaskRepository(self.workspace)
         recovered = restarted.recover_unfinished()
         self.assertEqual([(task.task_id, task.status) for task in recovered], [("restart_1", TaskStatus.PAUSED)])
 
@@ -161,8 +175,12 @@ class AgentTaskCompatibilityTests(unittest.TestCase):
         self.agent = AARANAgent()
         self.agent.workspace = self.workspace
         self.agent.permissions = PermissionManager(mode="autonomous")
-        self.agent.task_repository = TaskRepository(self.workspace, self.agent.permissions)
-        self.agent.task_manager = TaskManager(self.agent.task_repository, agent=self.agent)
+        self.agent.task_repository = TaskRepository(self.workspace)
+        self.agent.task_manager = TaskManager(
+            self.agent.task_repository, agent=self.agent,
+            permission_manager=self.agent.permissions,
+            authorization_root=self.workspace,
+        )
 
     def tearDown(self):
         self.temp.cleanup()

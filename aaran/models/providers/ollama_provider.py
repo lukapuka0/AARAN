@@ -1,18 +1,51 @@
 """Ollama implementation retaining AARAN's current local tool-call path."""
 
 import time
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
-from aaran.models.contracts import ModelProviderError, ModelResponse, ModelToolCall, ModelUsage
+from aaran.models.contracts import (
+    ModelProviderError,
+    ModelResponse,
+    ModelToolCall,
+    ModelUsage,
+    ProviderCapabilities,
+)
 from .base import ModelProvider
 
 
 class OllamaProvider(ModelProvider):
     provider_id = "ollama"
+    capabilities = ProviderCapabilities(
+        frozenset({"chat", "json_output", "tool_calling", "planning", "coding", "reasoning", "research"}),
+        {"ollama": {"api": "chat", "native_tool_calls": True, "json_mode": True}},
+    )
 
-    def __init__(self, client=None):
+    def __init__(self, client=None, host="http://127.0.0.1:11434"):
+        parsed = urlsplit(host)
+        hostname = parsed.hostname
+        loopback = False
+        if hostname:
+            try:
+                loopback = ip_address(hostname).is_loopback
+            except ValueError:
+                loopback = hostname.casefold() == "localhost"
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not hostname
+            or not loopback
+            or parsed.username
+            or parsed.password
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("Ollama local provider host must be a loopback URL without credentials or extra paths.")
         if client is None:
             import ollama
-            client = ollama.Client(timeout=60.0)
+            # Pass the host explicitly so OLLAMA_HOST cannot redirect private
+            # local-agent prompts to a remote service.
+            client = ollama.Client(host=host, timeout=60.0)
         self.client = client
 
     def is_available(self, model_spec):
@@ -42,28 +75,41 @@ class OllamaProvider(ModelProvider):
             )
         except Exception as error:
             raise ModelProviderError(self.provider_id, f"local request failed ({type(error).__name__})", retryable=True) from None
-        message = getattr(response, "message", None)
-        content = getattr(message, "content", None)
-        if isinstance(response, dict):
-            message = response.get("message", {})
-            content = message.get("content", "") if isinstance(message, dict) else ""
+        message = _field(response, "message")
+        if not isinstance(message, dict) and message is None:
+            raise ModelProviderError(self.provider_id, "local response has no message object")
+        content = _field(message, "content", "")
+        if content is None:
+            content = ""
+        if not isinstance(content, str):
+            raise ModelProviderError(self.provider_id, "local response content must be text")
+        raw_calls = _field(message, "tool_calls", ()) or ()
+        if not isinstance(raw_calls, (list, tuple)):
+            raise ModelProviderError(self.provider_id, "local response tool calls must be a list")
         calls = []
-        for call in (getattr(message, "tool_calls", None) or (message.get("tool_calls", []) if isinstance(message, dict) else [])):
-            function = getattr(call, "function", None)
-            if function is None and isinstance(call, dict):
-                function = call.get("function", call)
-            if function is not None:
-                if isinstance(function, dict):
-                    calls.append(ModelToolCall(function.get("name", ""), function.get("arguments") or {}))
-                else:
-                    calls.append(ModelToolCall(function.name, function.arguments or {}))
-        input_tokens = getattr(response, "prompt_eval_count", None)
-        output_tokens = getattr(response, "eval_count", None)
-        if isinstance(response, dict):
-            input_tokens = response.get("prompt_eval_count")
-            output_tokens = response.get("eval_count")
+        for call in raw_calls:
+            function = _field(call, "function")
+            if function is None:
+                raise ModelProviderError(self.provider_id, "local response contains a tool call without a function")
+            name = _field(function, "name")
+            arguments = _field(function, "arguments", {})
+            call_id = _field(call, "id")
+            if not isinstance(name, str) or not name.strip():
+                raise ModelProviderError(self.provider_id, "local response contains a tool call with an invalid name")
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                raise ModelProviderError(self.provider_id, "local response tool arguments must be an object")
+            if call_id is not None and not isinstance(call_id, str):
+                raise ModelProviderError(self.provider_id, "local response tool call id must be text")
+            calls.append(ModelToolCall(name, arguments, call_id))
+        input_tokens = _field(response, "prompt_eval_count")
+        output_tokens = _field(response, "eval_count")
+        for token_count in (input_tokens, output_tokens):
+            if token_count is not None and (isinstance(token_count, bool) or not isinstance(token_count, int) or token_count < 0):
+                raise ModelProviderError(self.provider_id, "local response token usage must be a non-negative integer")
         return ModelResponse(
-            text=content or "",
+            text=content,
             provider_id=self.provider_id,
             model_id=model_spec.model_name,
             usage=ModelUsage(input_tokens, output_tokens, 0.0),
@@ -71,3 +117,9 @@ class OllamaProvider(ModelProvider):
             raw_message=message,
             latency_seconds=time.monotonic() - started,
         )
+
+
+def _field(value, name, default=None):
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
