@@ -27,32 +27,84 @@ Check that `project/message.txt` and `project/status.txt` still contain
 `original` and `pending`. Preview the correction without applying it.
 Recovery is for a stopped process only; it marks interrupted records paused.
 
-## Real inference on the owner’s PC
+## Real two-file inference on Windows
 
-Use an already installed Ollama server and Python client, with a small
-installed model that supports structured output and tool calls. Verify
-that the server is in [local-only mode](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features).
-The CLI refuses API keys, redirects and proxies and requires the local
-server to report cloud disabled. If that status is unavailable, stop;
-do not reroute to cloud or download a different model for this milestone.
-
-```powershell
-ollama list
-py -3.12 -B -m aaran.development_cli run "Make the fixture message ready" --ollama-model "<installed local tag>"
-```
-
-Start with the default one-file fixture, then repeat with
-`--fixture-profile paired` only after the first real run is verified.
-A real model need not fail its first attempt. Record Python version,
-model tag, successful/failed/denied states and whether readback confirmed
-the exact unchanged source. Do not share private prompts or full machine logs.
-
-If even plain asyncio stalls, verify Python separately with a fixed timeout.
-This test does not load AARAN or change Windows protections:
+Use a **fresh PowerShell window** and an already installed Ollama service
+and model. Do not modify Windows security, run elevated, or download a model
+for this pilot. Use any already installed Python 3.12+ that passes the
+event-loop check; the commands below use Python 3.12 as an example.
+If your normal terminal only has a different compatible version, replace
+`-3.12` consistently. The managed session and your normal terminal may
+behave differently; a stalled runtime is not a passing acceptance result.
 
 ```powershell
+py -0p
 py -3.12 -B -u -c "import asyncio,faulthandler; faulthandler.dump_traceback_later(6,exit=True); asyncio.run(asyncio.sleep(0)); faulthandler.cancel_dump_traceback_later(); print('asyncio passed')"
 ```
 
-The staged workflow and mock provider wiring are tested. Live inference,
-GPU utilization and this exact PC’s Windows environment are not confirmed.
+Stop if this does not print `asyncio passed`. Once you have reviewed this
+draft, use a separate disposable checkout; the commands do not touch
+your existing AARAN folder. The Python Ollama client is a free dependency;
+skip the install if it is already available in the interpreter you use.
+
+```powershell
+$Checkout = Join-Path $env:TEMP ("aaran-local-review-" + [guid]::NewGuid().ToString("N"))
+git clone --single-branch --branch dev/real-local-acceptance https://github.com/lukapuka0/AARAN.git $Checkout
+if ($LASTEXITCODE -ne 0) { throw "Could not clone the reviewed draft" }
+Set-Location $Checkout
+git rev-parse HEAD
+py -3.12 -m venv .venv
+if ($LASTEXITCODE -ne 0) { throw "Could not create the pilot environment" }
+$Python = Join-Path $Checkout ".venv\Scripts\python.exe"
+& $Python -m pip install --only-binary=:all: ollama
+if ($LASTEXITCODE -ne 0) { throw "Could not install the Python client" }
+$Model = "qwen3.5:9b"
+& $Python -B -m aaran.development_cli preflight --ollama-model $Model
+if ($LASTEXITCODE -ne 0) { throw "Local Ollama preflight did not pass" }
+```
+
+Check that the printed commit matches the exact draft head you reviewed.
+Replace `$Model` only with an exact, already installed tag supporting JSON
+and tool calls. The preflight makes read-only loopback requests, not an
+inference request; it confirms cloud-disabled status and the installed tag.
+If cloud status cannot be confirmed, stop. See the
+[Ollama local-only documentation](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features).
+Do not supply credentials or route through another service.
+
+```powershell
+$Run = Join-Path $env:TEMP ("aaran-local-run-" + [guid]::NewGuid().ToString("N"))
+& $Python -B -m aaran.development_cli run "Change the staged message to ready and status to checked. Keep a final newline in both files." --fixture-profile paired --ollama-model $Model --run-dir $Run
+$PilotExit = $LASTEXITCODE
+Write-Host "Pilot exit code: $PilotExit"
+```
+
+Read the plan, dispatch and per-file write prompts. Approve only the
+synthetic two-file scope. No correction is necessary if the first
+candidate passes. A failed verification may offer a new plan with fresh
+approvals; a denied write must not yield a ready proposal. A passing run
+shows both paths in the preview and reports no application of the patch.
+
+After the original process exits, launch a **separate CLI process** to
+discover and reopen saved plans, even if you did not keep the IDs:
+
+```powershell
+$Plans = & $Python -B -m aaran.development_cli history $Run | ConvertFrom-Json
+$Plans | Format-Table plan_id, plan_state, corrects, correction_plan_id
+# Choose the plan ID from the successful proposal (the correction if one was used):
+$Plan = Read-Host "Plan ID to inspect"
+& $Python -B -m aaran.development_cli inspect $Run $Plan
+$Message = [BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $Run "project\message.txt"))).Replace("-", "")
+$Status = [BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $Run "project\status.txt"))).Replace("-", "")
+if ($Message -ne "6F726967696E616C0A" -or $Status -ne "70656E64696E670A") { throw "Baseline bytes changed" }
+Write-Host "Both source fixtures remained byte-identical."
+```
+
+Only after an interrupted process
+has stopped, use `& $Python -B -m aaran.development_cli recover $Run`;
+it may pause records but will never redispatch. Report the exact reviewed
+commit, Python version, model tag, whether both staged edits verified and
+reopened, and whether baseline bytes stayed unchanged. No private logs needed.
+
+Cloud tests use simulated inference and exercise failure, denial, history,
+and workspace behavior. They do not confirm this PC's loopback access,
+real model output, GPU utilization, or Windows end-to-end success.

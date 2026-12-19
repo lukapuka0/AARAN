@@ -7,6 +7,8 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+
+import httpx
 from unittest.mock import Mock, patch
 
 from aaran import development_cli as cli
@@ -112,7 +114,7 @@ class DevelopmentCLITests(unittest.TestCase):
         self.assertFalse((self.root / "agent-workspaces").exists())
 
     def test_ollama_transport_reuses_the_workflow_without_a_live_call(self):
-        provider_fixture = cli._ScriptedProvider()
+        provider_fixture = cli._ScriptedProvider(cli._PAIRED)
         provider_fixture.attempt = 1  # Script a passing first candidate for this transport test.
         transport = Mock()
         transport.list.return_value = {"models": [{"model": "fixture-tag"}]}
@@ -135,18 +137,83 @@ class DevelopmentCLITests(unittest.TestCase):
         client = Mock(return_value=transport)
         with patch.dict(sys.modules, {"ollama": SimpleNamespace(Client=client)}), patch.dict(
             "os.environ", {"OLLAMA_API_KEY": ""}
-        ), patch.object(cli, "_require_offline_server") as offline:
+        ), patch.object(cli, "_require_offline_server") as offline, patch.object(
+            cli, "_ollama_metadata", return_value={"models": [{"model": "fixture-tag"}]}
+        ):
             code, output, errors, _ = self.invoke(
                 ["run", "Make the staged message ready", "--run-dir", str(self.root),
-                 "--ollama-model", "fixture-tag"], "yyy",
+                 "--fixture-profile", "paired", "--ollama-model", "fixture-tag"], "yyyy",
             )
         self.assertEqual((code, errors), (0, ""))
         client.assert_called_once_with(
             host="http://127.0.0.1:11434", timeout=60.0, trust_env=False, follow_redirects=False,
         )
-        self.assertEqual(offline.call_count, 4)
+        self.assertEqual(offline.call_count, 5)
         self.assertEqual(transport.chat.call_count, 4)
         self.assertIn('"ready_for_human_approval": true', output)
+        self.assertIn("+++ b/status.txt", output)
+        self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
+        self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
+
+    def test_incomplete_local_planning_response_never_dispatches(self):
+        client = Mock()
+        client.list.return_value = {"models": [{"model": "fixture:9b"}]}
+        client.chat.return_value = {"message": {"content": '{"tasks": []}'}}
+        with patch.dict(sys.modules, {"ollama": SimpleNamespace(Client=Mock(return_value=client))}), patch.dict(
+            "os.environ", {"OLLAMA_API_KEY": ""}
+        ), patch.object(cli, "_ollama_metadata", side_effect=[
+            {"cloud": {"disabled": True}}, {"models": [{"model": "fixture:9b"}]},
+            {"cloud": {"disabled": True}},
+        ]):
+            code, _, errors, prompt = self.invoke(
+                ["run", "Update files", "--fixture-profile", "paired",
+                 "--run-dir", str(self.root), "--ollama-model", "fixture:9b"]
+            )
+        self.assertEqual((code, prompt.call_count), (2, 0))
+        self.assertIn("No changes were applied", errors)
+        self.assertFalse((self.root / "agent-workspaces").exists())
+        self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
+
+    def test_preflight_checks_loopback_metadata_only(self):
+        offline, tags = Mock(), Mock()
+        offline.json.return_value = {"cloud": {"disabled": True}}
+        tags.json.return_value = {"models": [{"model": "fixture:9b"}]}
+        with patch.dict("os.environ", {"OLLAMA_API_KEY": ""}), patch(
+            "httpx.get", side_effect=[offline, tags]
+        ) as get, patch.object(cli, "_ollama_provider", side_effect=AssertionError("inference client")):
+            code, output, errors, prompt = self.invoke(["preflight", "--ollama-model", "fixture:9b"])
+        self.assertEqual((code, errors, prompt.call_count), (0, "", 0))
+        self.assertIn("No inference ran", output)
+        self.assertEqual([call.args[0] for call in get.call_args_list],
+                         ["http://127.0.0.1:11434/api/status", "http://127.0.0.1:11434/api/tags"])
+        self.assertTrue(all(call.kwargs == dict(timeout=3.0, trust_env=False, follow_redirects=False)
+                            for call in get.call_args_list))
+        self.assertFalse(self.root.exists())
+
+    def test_live_failure_before_run_creation_never_falls_back_to_scripted_model(self):
+        with patch.dict("os.environ", {"OLLAMA_API_KEY": ""}):
+            for error, diagnostic in (
+                (httpx.ConnectError("private detail"), "Could not connect"),
+                (httpx.ReadTimeout("private detail"), "timed out"),
+            ):
+                with self.subTest(kind=type(error)), patch("httpx.get", side_effect=error):
+                    code, output, errors, prompt = self.invoke(
+                        ["run", "Update files", "--fixture-profile", "paired",
+                         "--run-dir", str(self.root), "--ollama-model", "fixture:9b"]
+                    )
+                self.assertEqual((code, output, prompt.call_count), (2, "", 0))
+                self.assertIn(diagnostic, errors)
+                self.assertNotIn("private detail", errors)
+                self.assertFalse(self.root.exists())
+
+    def test_ollama_rejects_absent_exact_tag_without_fallback(self):
+        with patch.dict("os.environ", {"OLLAMA_API_KEY": ""}), patch.object(
+            cli, "_ollama_metadata",
+            side_effect=[{"cloud": {"disabled": True}}, {"models": [{"model": "fixture:latest"}]}],
+        ):
+            code, output, errors, prompt = self.invoke(["preflight", "--ollama-model", "fixture:9b"])
+        self.assertEqual((code, output, prompt.call_count), (2, "", 0))
+        self.assertIn("not installed", errors)
 
     def test_ollama_cloud_setting_unknown_or_enabled_fails_closed(self):
         response = Mock()
