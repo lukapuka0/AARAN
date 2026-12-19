@@ -85,6 +85,21 @@ Do not include wrapper objects or other fields. Examples:
 Use paused when more permission or user action is needed. Never claim that staging changes were applied to the assigned project."""
 
 
+def _final_summary_schema():
+    string_list = {"type": "array", "items": {"type": "string"}, "maxItems": 20}
+    return {
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": ["completed", "paused", "failed"]},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "needs_approval": string_list,
+            "unsupported_operations": string_list,
+        },
+        "required": ["status", "summary"],
+        "additionalProperties": False,
+    }
+
+
 class LocalModelAgent(AgentAdapter):
     """A local-only tool-using worker. It never executes generated code or commands."""
 
@@ -105,13 +120,14 @@ class LocalModelAgent(AgentAdapter):
     max_tool_calls_per_turn = 8
     max_context_bytes = 256_000
 
-    def __init__(self, model_router, permissions, source_workspace, workspace_parent=None):
+    def __init__(self, model_router, permissions, source_workspace, workspace_parent=None, *, repair_final_summary=False):
         if model_router is None or permissions is None:
             raise ValueError("LocalModelAgent requires AARAN's ModelRouter and PermissionManager.")
         self.model_router = model_router
         self.permissions = permissions
         self.source_workspace = source_workspace
         self.workspace_parent = workspace_parent
+        self.repair_final_summary = repair_final_summary
         self._active = {}
         self._results = {}
         self._artifacts = {}
@@ -200,6 +216,7 @@ class LocalModelAgent(AgentAdapter):
             final = None
             model_error_type = None
             failure_diagnostic = None
+            summary_repair = False
             for turn in range(self.max_turns):
                 if cancellation.is_set():
                     final = {"status": "cancelled", "summary": "Cancellation was requested.", "needs_approval": [], "unsupported_operations": []}
@@ -216,7 +233,8 @@ class LocalModelAgent(AgentAdapter):
                         json_mode=True,
                         timeout_seconds=min(float(request.timeout_seconds or 60), 60.0),
                         max_output_tokens=3000,
-                        tools=_TOOLS,
+                        tools=[] if summary_repair else _TOOLS,
+                        response_schema=_final_summary_schema() if summary_repair else None,
                     ))
                 except ModelError as error:
                     model_error_type = type(error).__name__
@@ -249,6 +267,16 @@ class LocalModelAgent(AgentAdapter):
                     final = {"status": "cancelled", "summary": "Cancellation was requested.", "needs_approval": [], "unsupported_operations": []}
                     break
                 assistant = {"role": "assistant", "content": response.text or ""}
+                if summary_repair and calls:
+                    error = AgentError("A final-summary repair attempted to request a tool.")
+                    failure_diagnostic = self._diagnostic("final_response_validation", error)
+                    final = {
+                        "status": "failed",
+                        "summary": "The summary retry requested an unsupported action. No retry tools ran.",
+                        "needs_approval": [],
+                        "unsupported_operations": [],
+                    }
+                    break
                 if calls:
                     if len(calls) > self.max_tool_calls_per_turn:
                         error = AgentError("Local model returned too many tool calls in one response.")
@@ -273,6 +301,19 @@ class LocalModelAgent(AgentAdapter):
                     try:
                         final = self._parse_final(response.text)
                     except AgentError as error:
+                        if (self.repair_final_summary and not summary_repair
+                                and turn + 1 < self.max_turns and not permission_denials
+                                and not operation_failures and not unsupported):
+                            # Drop invalid model text. The next turn only describes completed work.
+                            messages.pop()
+                            messages.append({
+                                "role": "user",
+                                "content": "Return only the final result JSON using recorded tool results. "
+                                           "Do not call tools or claim any new actions.",
+                            })
+                            summary_repair = True
+                            self._progress(on_progress, task_id, "final_summary_retry", {})
+                            continue
                         failure_diagnostic = self._diagnostic("final_response_validation", error)
                         final = {
                             "status": "failed",
@@ -478,7 +519,7 @@ class LocalModelAgent(AgentAdapter):
             raise AgentError("Final response must be text no larger than 64 KB.")
         try:
             value = json.loads(text)
-        except (TypeError, json.JSONDecodeError) as error:
+        except (TypeError, json.JSONDecodeError, RecursionError) as error:
             raise AgentError("Final response is not valid JSON.") from error
         if not isinstance(value, dict):
             raise AgentError("Final response must be a top-level JSON object; wrapper values are not accepted.")

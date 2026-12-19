@@ -532,6 +532,36 @@ class LocalAgentTests(unittest.TestCase):
                 finally:
                     orchestrator.close(wait=True)
 
+    def test_opt_in_summary_repair_never_repeats_staged_writes(self):
+        for repair_reply, outcome in (
+            (final(), "completed"),
+            (tool("write_file", {"path": "extra.txt", "content": "should not run"}), "failed"),
+            (ModelResponse("still invalid", "fake-local", "fake-model"), "failed"),
+        ):
+            with self.subTest(outcome=outcome, repair=repair_reply.text):
+                router = FakeLocalRouter([
+                    tool("write_file", {"path": "summary.txt", "content": "staged once\n"}),
+                    ModelResponse("private invalid response", "fake-local", "fake-model"),
+                    repair_reply,
+                ])
+                agent = LocalModelAgent(
+                    router, self.permissions, self.source, self.workspaces,
+                    repair_final_summary=True,
+                )
+                progress = []
+                result = agent.submit_task(AgentTaskRequest("Write and report"), progress.append)
+                self.assertEqual(result.status, outcome)
+                self.assertEqual(result.metadata["changed_files"], ["summary.txt"])
+                self.assertEqual(sum(e.event_type == "file_written" for e in progress), 1)
+                self.assertEqual(sum(e.event_type == "final_summary_retry" for e in progress), 1)
+                self.assertEqual(len(router.requests), 3)
+                self.assertEqual(router.requests[-1].tools, [])
+                self.assertEqual(router.requests[-1].required_data_boundary, "local")
+                self.assertEqual(router.requests[-1].response_schema["required"], ["status", "summary"])
+                self.assertNotIn("private invalid response", str(router.requests[-1].messages))
+                self.assertFalse((self.source / "summary.txt").exists())
+                self.assertFalse((Path(result.metadata["workspace"]) / "extra.txt").exists())
+
     def test_malformed_final_after_write_is_saved_in_aaran_task_history(self):
         permissions = PermissionManager(mode="autonomous", approved_task=True)
         task_root = self.root / "AppData" / "AARAN" / "TaskState"

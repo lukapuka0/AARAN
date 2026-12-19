@@ -138,20 +138,30 @@ class DevelopmentCLITests(unittest.TestCase):
         transport.list.return_value = {"models": [{"model": "fixture-tag"}]}
 
         first_bad = True
+        first_summary_bad = True
 
         def chat(**kwargs):
-            nonlocal first_bad
+            nonlocal first_bad, first_summary_bad
             messages = kwargs["messages"]
             system = messages[0].get("content", "")
             phase = ("agent_tool_use" if kwargs["tools"] else "review"
                      if "Review the supplied" in system else "planning")
+            repairing_summary = messages[-1].get("content", "").startswith("Return only the final result JSON")
+            if repairing_summary:
+                self.assertIsNone(kwargs["tools"])
+                self.assertEqual(kwargs["format"]["required"], ["status", "summary"])
+                self.assertNotIn("private invalid final", str(messages))
+                phase = "agent_tool_use"
+            elif phase == "agent_tool_use" and messages[-1]["role"] == "tool" and first_summary_bad:
+                first_summary_bad = False
+                return {"message": {"content": "private invalid final"}}
             if phase == "planning" and first_bad:
                 first_bad = False
                 return {"message": {"content": '{status: "ready"}', "thinking": "private reasoning"}}
             if phase in ("planning", "review"):
                 self.assertIsInstance(kwargs["format"], dict)
                 self.assertIn("num_predict", kwargs["options"])
-            else:
+            elif not repairing_summary:
                 self.assertEqual(kwargs["format"], "json")
             self.assertNotIn("private reasoning", str(messages))
             self.assertNotIn('{status:', str(messages))
@@ -179,8 +189,8 @@ class DevelopmentCLITests(unittest.TestCase):
         client.assert_called_once_with(
             host="http://127.0.0.1:11434", timeout=60.0, trust_env=False, follow_redirects=False,
         )
-        self.assertEqual(offline.call_count, 6)
-        self.assertEqual(transport.chat.call_count, 5)
+        self.assertEqual(offline.call_count, 7)
+        self.assertEqual(transport.chat.call_count, 6)
         self.assertIn('"ready_for_human_approval": true', output)
         self.assertIn("+++ b/status.txt", output)
         self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
