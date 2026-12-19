@@ -1,11 +1,15 @@
 """OpenAI Responses API adapter (text and JSON output)."""
 
-from aaran.models.contracts import ModelProviderError, ModelResponse, ModelUsage
+from aaran.models.contracts import ModelProviderError, ModelResponse, ModelUsage, ProviderCapabilities
 from .base import JsonHttpTransport, ModelProvider, get_api_key, plain_messages, usage_tokens
 
 
 class OpenAIProvider(ModelProvider):
     provider_id = "openai"
+    capabilities = ProviderCapabilities(
+        frozenset({"chat", "json_output", "planning", "coding", "reasoning", "research"}),
+        {"openai": {"api": "responses", "tool_calling": False}},
+    )
 
     def __init__(self, api_key_env="OPENAI_API_KEY", base_url="https://api.openai.com/v1", transport=None):
         self.api_key_env = api_key_env

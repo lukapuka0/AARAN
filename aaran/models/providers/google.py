@@ -2,12 +2,16 @@
 
 from urllib.parse import quote
 
-from aaran.models.contracts import ModelProviderError, ModelResponse, ModelUsage
+from aaran.models.contracts import ModelProviderError, ModelResponse, ModelUsage, ProviderCapabilities
 from .base import JsonHttpTransport, ModelProvider, get_api_key, plain_messages
 
 
 class GoogleGeminiProvider(ModelProvider):
     provider_id = "google"
+    capabilities = ProviderCapabilities(
+        frozenset({"chat", "json_output", "planning", "coding", "reasoning", "research"}),
+        {"google": {"api": "generateContent", "tool_calling": False}},
+    )
 
     def __init__(self, api_key_env="GEMINI_API_KEY", base_url="https://generativelanguage.googleapis.com/v1beta", transport=None):
         self.api_key_env = api_key_env

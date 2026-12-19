@@ -215,12 +215,21 @@ class AppServerClient:
             )
             self._send({"jsonrpc": "2.0", "id": message["id"], "result": fallback})
 
-    def start_thread(self, cwd, sandbox="read-only", approval_policy="on-request"):
+    def start_thread(self, cwd, sandbox="read-only", approval_policy="on-request",
+                     forbidden_workspace=None):
         if sandbox != "read-only":
             raise CodexProtocolError("AARAN Codex tasks require read-only mode; file changes need individual approval.")
+        workspace = Path(cwd).resolve()
+        if forbidden_workspace is not None:
+            live_root = Path(forbidden_workspace).resolve()
+            if (
+                workspace == live_root
+                or workspace.is_relative_to(live_root)
+                or live_root.is_relative_to(workspace)
+            ):
+                raise CodexProtocolError("Codex task workspace must be separate from the live project.")
         if self.codex_home is not None:
             home = self.codex_home.resolve()
-            workspace = Path(cwd).resolve()
             if home == workspace or home.is_relative_to(workspace) or workspace.is_relative_to(home):
                 raise CodexProtocolError("Codex home and task workspace must be separate directories.")
         result = self.request("thread/start", {

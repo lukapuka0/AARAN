@@ -1,6 +1,7 @@
 
 from agent import AARANAgent
 from aaran.models import ModelRequest
+from security import serialized_input
 
 
 def main():
@@ -10,7 +11,7 @@ def main():
     print("Ask me anything. Type 'exit' to quit.\n")
 
     while True:
-        user_input = input("You: ")
+        user_input = serialized_input("You: ")
 
         if user_input.lower() == "exit":
             print("AARAN: Until next time.")

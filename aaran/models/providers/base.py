@@ -6,11 +6,12 @@ import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from aaran.models.contracts import ModelProviderError
+from aaran.models.contracts import ModelProviderError, ProviderCapabilities
 
 
 class ModelProvider(ABC):
     provider_id = "abstract"
+    capabilities = ProviderCapabilities(frozenset())
 
     @abstractmethod
     def is_available(self, model_spec):

@@ -2,14 +2,23 @@
 
 from pathlib import Path
 
+from .patches import PatchError, _safe_relative_from_event
+
 
 _MAX_DIFF_CHARS = 16000
 
 
 class PermissionManagerBridge:
-    def __init__(self, permission_manager, workspace):
+    def __init__(self, permission_manager, workspace, live_workspace=None):
         self.permissions = permission_manager
         self.workspace = Path(workspace).resolve()
+        self.live_workspace = Path(live_workspace).resolve() if live_workspace is not None else None
+        if self.live_workspace is not None and (
+            self.workspace == self.live_workspace
+            or self.workspace.is_relative_to(self.live_workspace)
+            or self.live_workspace.is_relative_to(self.workspace)
+        ):
+            raise ValueError("Codex workspace must be separate from the live project.")
         self._pending_changes = {}
 
     def observe(self, event):
@@ -22,7 +31,7 @@ class PermissionManagerBridge:
             return
         changes = item.get("changes")
         if isinstance(changes, list) and changes:
-            self._pending_changes[item["id"]] = changes
+            self._pending_changes[str(item["id"])] = [dict(change) if isinstance(change, dict) else change for change in changes]
 
     def approve(self, method, params):
         """Return an App Server decision; malformed/unknown requests are denied."""
@@ -38,27 +47,20 @@ class PermissionManagerBridge:
         return self.approve(method, params)
 
     def _command(self, params):
-        cwd = params.get("cwd")
-        command = params.get("command")
-        if not cwd or not command:
-            return {"decision": "decline"}
-        try:
-            resolved_cwd = Path(cwd).resolve()
-        except (OSError, TypeError, ValueError):
-            return {"decision": "decline"}
-        if not self.permissions.is_within(resolved_cwd, self.workspace) and not self.permissions.authorize_path(
-            resolved_cwd, self.workspace, "write"
-        ):
-            return {"decision": "decline"}
-        target = f"Codex command in {resolved_cwd}: {command}"
-        if not self.permissions.authorize("shell", target=target):
-            return {"decision": "decline"}
-        return {"decision": "accept"}
+        # A command can name files outside cwd and spawn arbitrary descendants.
+        # The patch approval boundary cannot mediate those writes, so command
+        # execution stays disabled until a separately verified OS boundary and
+        # a constrained command policy exist.
+        return {"decision": "decline"}
 
     def _file_changes(self, params):
+        item_id = params.get("itemId")
+        pending = self._pending_changes.pop(str(item_id), None) if item_id is not None else None
         changes = params.get("changes")
+        if pending is not None and isinstance(changes, list) and changes != pending:
+            return {"decision": "decline"}
         if not isinstance(changes, list):
-            changes = self._pending_changes.pop(params.get("itemId"), None)
+            changes = pending
         if not isinstance(changes, list) or not changes:
             return {"decision": "decline"}
         for change in changes:
@@ -67,17 +69,17 @@ class PermissionManagerBridge:
             raw_path = change.get("path") or change.get("filePath")
             if not raw_path:
                 return {"decision": "decline"}
-            diff = change.get("diff")
-            if not isinstance(diff, str) or not diff.strip() or len(diff) > _MAX_DIFF_CHARS:
-                return {"decision": "decline"}
             try:
-                candidate = Path(raw_path)
-                target = (candidate if candidate.is_absolute() else self.workspace / candidate).resolve()
-            except (OSError, TypeError, ValueError):
+                relative_path = _safe_relative_from_event(raw_path, self.workspace)
+            except (PatchError, OSError, TypeError, ValueError):
+                return {"decision": "decline"}
+            diff = change.get("diff")
+            if not isinstance(diff, str) or not diff.strip() or "\x00" in diff or len(diff) > _MAX_DIFF_CHARS:
                 return {"decision": "decline"}
             kind = str(change.get("kind") or change.get("type") or change.get("status") or "").lower()
             if kind not in {"add", "added", "update", "updated", "delete", "deleted", "remove", "removed"}:
                 return {"decision": "decline"}
+            target = self.workspace / relative_path
             operation = "delete" if kind in {"delete", "deleted", "remove", "removed"} else "write"
             if operation == "delete":
                 # Codex deletions remain explicitly approved through the central policy.

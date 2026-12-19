@@ -41,6 +41,7 @@ backups/
 *.swp
 *.swo
 *.tmp
+*.aaran-tmp
 
 # Runtime logs and generated state
 *.log
@@ -56,6 +57,14 @@ Desktop.ini
 # AARAN Codex authentication and sandbox secrets
 CodexHome/
 **/CodexHome/
+CodexWorkspaces/
+**/CodexWorkspaces/
+TaskState/
+**/TaskState/
+PatchRollback/
+**/PatchRollback/
+PatchTemp/
+**/PatchTemp/
 .sandbox-secrets
 .sandbox-secrets/
 **/.sandbox-secrets

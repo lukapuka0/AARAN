@@ -1,15 +1,96 @@
 """Behavioral tests for the shared AARAN permission policy."""
 
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 from agent import AARANAgent
-from security import PermissionManager
+from security import PermissionManager, serialized_input
 
 
 class PermissionManagerTests(unittest.TestCase):
+    def test_task_path_approval_is_exact_and_does_not_grant_sibling_paths(self):
+        manager = PermissionManager(mode="assist")
+        events = []
+        targets = []
+
+        def answer(prompt):
+            targets.append(prompt)
+            return "y" if "first.txt" in prompt else "n"
+
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.input", side_effect=answer):
+            root = Path(directory)
+            first = root / "first.txt"
+            second = root / "second.txt"
+            self.assertTrue(manager.authorize_task_path(first, root, "write", task_id="task-one", on_permission_event=lambda kind, value: events.append((kind, value))))
+            self.assertFalse(manager.authorize_task_path(second, root, "write", task_id="task-one", on_permission_event=lambda kind, value: events.append((kind, value))))
+
+        requests = [value for kind, value in events if kind == "permission_request"]
+        decisions = [value for kind, value in events if kind == "permission_decision"]
+        self.assertEqual(len(requests), 2)
+        self.assertNotEqual(requests[0]["request_id"], requests[1]["request_id"])
+        self.assertEqual([item["approval_status"] for item in requests], ["pending", "pending"])
+        self.assertEqual([item["approval_status"] for item in decisions], ["approved", "denied"])
+        self.assertEqual([item["task_id"] for item in requests], ["task-one", "task-one"])
+        self.assertEqual([item["operation_type"] for item in requests], ["write", "write"])
+        self.assertEqual([item["target_path"] for item in requests], [str(first.resolve()), str(second.resolve())])
+        self.assertEqual(len(targets), 2)
+
+    def test_interactive_prompts_are_serialized_across_threads(self):
+        manager = PermissionManager(mode="assist")
+        active = 0
+        maximum_active = 0
+        state_lock = threading.Lock()
+
+        def answer(_prompt):
+            nonlocal active, maximum_active
+            with state_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            time.sleep(0.03)
+            with state_lock:
+                active -= 1
+            return "y"
+
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.input", side_effect=answer):
+            root = Path(directory)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outcomes = list(pool.map(
+                    lambda index: manager.authorize_task_path(root / f"{index}.txt", root, "write"),
+                    range(8),
+                ))
+        self.assertEqual(outcomes, [True] * 8)
+        self.assertEqual(maximum_active, 1)
+
+    def test_application_input_and_permission_prompts_share_one_lock(self):
+        manager = PermissionManager(mode="assist")
+        active = 0
+        maximum_active = 0
+        guard = threading.Lock()
+
+        def answer(_prompt=""):
+            nonlocal active, maximum_active
+            with guard:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            time.sleep(0.02)
+            with guard:
+                active -= 1
+            return "y"
+
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.input", side_effect=answer):
+            root = Path(directory)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                permission = pool.submit(manager.authorize_task_path, root / "target.txt", root, "write")
+                cli_input = pool.submit(serialized_input, "You: ")
+                self.assertTrue(permission.result())
+                self.assertEqual(cli_input.result(), "y")
+        self.assertEqual(maximum_active, 1)
+
     def test_modes_are_consistent_for_workspace_writes(self):
         for mode, expected in (("observe", False), ("assist", None), ("autonomous", True)):
             manager = PermissionManager(mode=mode)

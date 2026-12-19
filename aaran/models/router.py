@@ -32,18 +32,47 @@ class ModelRouter:
         self.settings = settings or ModelSelectionSettings()
         self.usage = usage_tracker or UsageTracker()
         self.last_route = None
+        self.registry.validate_provider_capabilities(self.providers)
 
     def register_provider(self, provider_id, provider):
+        if provider_id not in self.registry.providers:
+            raise ModelSelectionError(f"Unknown provider: {provider_id}")
+        previous = self.providers.get(provider_id)
         self.providers[provider_id] = provider
+        try:
+            self.registry.validate_provider_capabilities(self.providers)
+        except Exception:
+            if previous is None:
+                self.providers.pop(provider_id, None)
+            else:
+                self.providers[provider_id] = previous
+            raise
+
+    @staticmethod
+    def _required_capabilities(request):
+        required = set(request.required_capabilities)
+        if request.json_mode:
+            required.add("json_output")
+        if request.tools:
+            required.add("tool_calling")
+        return frozenset(required)
 
     def _available(self, request):
         candidates = []
+        required = self._required_capabilities(request)
         for model in self.registry.models.values():
             provider_spec = self.registry.providers.get(model.provider_id)
             provider = self.providers.get(model.provider_id)
             if not model.enabled or not model.available or not provider_spec or not provider_spec.enabled or not provider:
                 continue
-            if not request.required_capabilities.issubset(model.capabilities):
+            if request.required_data_boundary == "local" and not provider_spec.local:
+                continue
+            if request.required_data_boundary == "remote" and provider_spec.local:
+                continue
+            if not required.issubset(model.capabilities):
+                continue
+            provider_capabilities = getattr(provider, "capabilities", None)
+            if provider_capabilities is None or not provider_capabilities.supports(required):
                 continue
             if model.task_types and request.task_type not in model.task_types:
                 continue

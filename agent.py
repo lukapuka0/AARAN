@@ -1,10 +1,16 @@
+import asyncio
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-from security import PermissionManager
+from security import PermissionManager, serialized_input
 from aaran.domain.models import TaskStatus
-from aaran.tasks import TaskManager, TaskRepository
+from aaran.tasks import TaskManager, TaskRepository, PlanningService, PlanCoordinator
+from aaran.tasks import AgentTaskOrchestrator
+from aaran.agents import AgentAdapterRegistry, LocalModelAgent
+from aaran.agents.codex import CodexAgentAdapter
 from aaran.models import ModelRequest, ModelRouter, ModelSelectionSettings, ModelRegistry
 from aaran.models.contracts import ModelSelectionError
 from aaran.models.factory import build_providers
@@ -34,15 +40,72 @@ class AARANAgent:
         default_spec = self.model_registry.get_model(self.model_registry.default_model_id)
         self.model = default_spec.model_name
         self._default_model_name = self.model
-        self.task_repository = TaskRepository(self.workspace, self.permissions)
-        self.task_manager = TaskManager(self.task_repository, agent=self)
+        self.task_repository = TaskRepository(self.workspace)
+        self.task_manager = TaskManager(
+            self.task_repository, agent=self, permission_manager=self.permissions,
+            authorization_root=self.workspace, legacy_projection=True,
+        )
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            managed_state_root = Path(local_app_data) / "AARAN" / "TaskState"
+            self.managed_task_repository = TaskRepository(managed_state_root)
+            self.managed_permissions = PermissionManager(mode=self.mode)
+            self.managed_task_manager = TaskManager(
+                self.managed_task_repository, agent=self,
+                permission_manager=self.managed_permissions,
+                authorization_root=managed_state_root, legacy_projection=False,
+            )
+            codex_workspace_parent = Path(local_app_data) / "AARAN" / "CodexWorkspaces"
+            patch_backup_root = Path(local_app_data) / "AARAN" / "PatchRollback"
+        else:
+            self.managed_task_repository = self.task_repository
+            self.managed_task_manager = self.task_manager
+            codex_workspace_parent = None
+            patch_backup_root = None
         # Fail closed until authentication and actual Windows/Codex sandbox
         # restrictions have been reviewed and explicitly approved.
         self.codex_executor = CodexTaskExecutor(
-            AppServerClient(), self.task_manager, self.permissions, self.workspace,
+            AppServerClient(),
+            self.managed_task_manager if local_app_data else None,
+            self.permissions,
+            self.workspace,
             sandbox_verified=False,
             authentication_approved=False,
+            workspace_parent=codex_workspace_parent,
+            patch_backup_root=patch_backup_root,
+            patch_workflow_enabled=False,
         )
+        self.agent_registry = AgentAdapterRegistry()
+        self.agent_registry.register(
+            "codex", lambda: CodexAgentAdapter(self.codex_executor)
+        )
+        local_agent_workspace_parent = (
+            Path(local_app_data) / "AARAN" / "AgentWorkspaces"
+            if local_app_data else None
+        )
+        self.agent_registry.register(
+            "local",
+            lambda: LocalModelAgent(
+                self.model_router,
+                self.permissions,
+                self.workspace,
+                local_agent_workspace_parent,
+            ),
+        )
+        self.agent_registry.select("local")
+        self.task_orchestrator = AgentTaskOrchestrator(
+            self.managed_task_manager,
+            self.agent_registry,
+            permission_manager=self.permissions,
+        )
+        self.planning_service = PlanningService(
+            self.model_router, context_provider=self._planning_context
+        )
+        self.plan_coordinator = PlanCoordinator(
+            self.task_orchestrator, self.planning_service, max_review_iterations=3
+        )
+        self.recovery_error = None
+        self.recovered_agent_tasks = []
         self.max_repair_cycles = 5
         self.max_tool_rounds = 20
 
@@ -89,8 +152,232 @@ Be resourceful, friendly and honest.
             "delete_file": self.delete_file,
             "run_python": self.run_python,
             "launch_python": self.launch_python,
+            "agent_task_create": self.agent_task_create,
+            "agent_task_inspect": self.agent_task_inspect,
+            "agent_task_list": self.agent_task_list,
+            "agent_task_dispatch": self.agent_task_dispatch,
+            "agent_task_cancel": self.agent_task_cancel,
+            "agent_task_handoff": self.agent_task_handoff,
+            "agent_task_history": self.agent_task_history,
+            "agent_task_recovered": self.agent_task_recovered,
         }
         self.tools = list(self.available_functions.values())
+
+    def startup_recovery(self):
+        """Recover interrupted managed tasks once the application is starting."""
+        try:
+            self.recovered_agent_tasks = self.task_orchestrator.recover_after_restart()
+            self.recovery_error = None
+        except (OSError, ValueError, PermissionError, EOFError) as error:
+            self.recovered_agent_tasks = []
+            self.recovery_error = type(error).__name__
+        return self.recovered_agent_tasks
+
+    @staticmethod
+    def _task_summary(task):
+        applied_paths = task.metadata.get("patch_applied_paths")
+        staged_local_change = any(
+            item.get("agent_id") == "local" and item.get("kind") == "unified_diff"
+            for item in task.artifacts
+            if isinstance(item, dict)
+        )
+        if isinstance(applied_paths, list) and applied_paths:
+            change_status = "applied_paths_recorded"
+        elif staged_local_change:
+            change_status = "staged_for_review"
+        else:
+            change_status = "application_status_unknown"
+        dispatch_approval = next(
+            (item for item in reversed(task.approvals) if item.action == "agent_task"),
+            None,
+        )
+        resume_request = next(
+            (item for item in reversed(task.approvals) if item.action == "resume_requested"),
+            None,
+        )
+        if dispatch_approval is None:
+            dispatch_approval_state = "not_recorded"
+        else:
+            dispatch_approval_state = "approved" if dispatch_approval.approved else "denied"
+        if resume_request is None:
+            resume_state = "not_requested"
+        else:
+            resume_state = "prepared_pending_fresh_approval"
+        return {
+            "task_id": task.task_id,
+            "goal": task.goal,
+            "status": task.status.value,
+            "agent_id": task.metadata.get("agent_id"),
+            "updated_at": task.updated_at,
+            "result": task.result.to_dict() if task.result else None,
+            "progress_count": len(task.progress),
+            "artifact_count": len(task.artifacts),
+            "change_status": {
+                "state": change_status,
+                "applied_paths": list(applied_paths) if isinstance(applied_paths, list) else [],
+            },
+            "approval_status": {
+                "agent_task": dispatch_approval_state,
+                "resume": resume_state,
+            },
+            "handoff_count": len(task.handoffs),
+            "state": task.metadata.get("orchestration_state"),
+        }
+
+    def agent_task_create(self, goal: str, context_json: str = "{}") -> str:
+        """Create an AARAN-owned agent task. Creation never starts execution."""
+        try:
+            context = json.loads(context_json)
+            if not isinstance(context, dict):
+                return "Task not created: context_json must contain a JSON object."
+            task = self.task_orchestrator.create_task(goal, context=context)
+            return f"Task created and saved as {task.task_id}; status is pending. No agent was dispatched."
+        except Exception as error:
+            return f"Task not created ({type(error).__name__}). Check permissions and task details."
+
+    def agent_task_inspect(self, task_id: str) -> str:
+        """Inspect one task's current state and saved result."""
+        try:
+            return json.dumps(self._task_summary(self.task_orchestrator.get_task(task_id)), ensure_ascii=False)
+        except Exception as error:
+            return f"Task could not be inspected ({type(error).__name__})."
+
+    def agent_task_list(self, include_completed: bool = True) -> str:
+        """List saved AARAN agent tasks without dispatching any work."""
+        try:
+            rows = [self._task_summary(task) for task in self.task_orchestrator.list_tasks(include_completed)]
+            return json.dumps(rows, ensure_ascii=False)
+        except Exception as error:
+            return f"Tasks could not be listed ({type(error).__name__})."
+
+    def agent_task_dispatch(self, task_id: str, timeout_seconds: int = 600) -> str:
+        """Request permission-gated dispatch of a saved task."""
+        try:
+            task = self.task_orchestrator.get_task(task_id)
+            agent_id = task.metadata.get("agent_id")
+            if agent_id == "codex" and (
+                not self.codex_executor.patch_workflow_enabled
+                or not self.codex_executor.authentication_approved
+                or not self.codex_executor.sandbox_verified
+                or self.codex_executor.task_manager is None
+            ):
+                return f"Task {task_id} was not dispatched: Codex execution is disabled pending independent security review."
+            if agent_id != "codex":
+                adapter = self.agent_registry.create(agent_id)
+                availability_reason = getattr(adapter, "availability_reason", None)
+                if callable(availability_reason):
+                    reason = availability_reason()
+                    if reason:
+                        return f"Task {task_id} was not dispatched: agent {agent_id} is unavailable ({reason})."
+                else:
+                    is_available = getattr(adapter, "is_available", None)
+                    if callable(is_available) and not is_available():
+                        return f"Task {task_id} was not dispatched: agent {agent_id} reports unavailable."
+            result = asyncio.run(self.task_orchestrator.dispatch(task_id, timeout_seconds=timeout_seconds))
+            return json.dumps(self._task_summary(result), ensure_ascii=False)
+        except Exception as error:
+            return f"Task was not dispatched ({type(error).__name__}). Check agent availability and permissions."
+
+    def agent_task_cancel(self, task_id: str) -> str:
+        """Request permission-gated cancellation of an active task."""
+        try:
+            accepted = asyncio.run(self.task_orchestrator.cancel(task_id))
+            return (
+                "Cancellation request accepted; this does not guarantee the agent has stopped."
+                if accepted else "No cancellation request was accepted."
+            )
+        except Exception as error:
+            return f"Cancellation request failed ({type(error).__name__})."
+
+    def agent_task_handoff(self, task_id: str, agent_id: str, instruction: str,
+                           context_json: str = "{}") -> str:
+        """Save a bounded, cycle-checked handoff to another registered agent."""
+        try:
+            context = json.loads(context_json)
+            if not isinstance(context, dict):
+                return "Handoff not saved: context_json must contain a JSON object."
+            task = self.task_orchestrator.handoff(task_id, agent_id, instruction, context)
+            return f"Handoff saved for task {task.task_id}; inspect it before dispatching the next agent."
+        except Exception as error:
+            return f"Handoff not saved ({type(error).__name__})."
+
+    def agent_task_history(self, task_id: str) -> str:
+        """Inspect task progress, agent runs, results, artifacts, approvals, and handoffs."""
+        try:
+            task = self.task_orchestrator.get_task(task_id)
+            history = {
+                "task_id": task.task_id,
+                "progress": task.progress,
+                "agent_runs": task.agent_runs,
+                "result": task.result.to_dict() if task.result else None,
+                "result_metadata": task.metadata.get("agent_result_metadata", {}),
+                "artifacts": task.artifacts,
+                "approvals": [approval.__dict__ for approval in task.approvals],
+                "handoffs": task.handoffs,
+            }
+            return json.dumps(history, ensure_ascii=False)
+        except Exception as error:
+            return f"Task history could not be inspected ({type(error).__name__})."
+
+    def agent_task_recovered(self) -> str:
+        """List tasks recovered as interrupted during application startup."""
+        try:
+            rows = [self._task_summary(task) for task in self.task_orchestrator.list_recovered_tasks()]
+            return json.dumps(rows, ensure_ascii=False)
+        except Exception as error:
+            return f"Recovered tasks could not be listed ({type(error).__name__})."
+
+    def agent_task_artifact(self, task_id: str, name: str = "changes.patch") -> str:
+        """Display a bounded local-agent patch; never applies it to the project."""
+        try:
+            task = self.task_orchestrator.get_task(task_id)
+            recorded = next((
+                artifact for artifact in task.artifacts
+                if artifact.get("agent_id") == "local" and artifact.get("name") == name
+            ), None)
+            if recorded is None or name != "changes.patch":
+                return "No supported local-agent change-set artifact was found for that task."
+            adapter = self.agent_registry.create("local")
+            return adapter.read_artifact(task_id, name)
+        except Exception as error:
+            return f"Artifact could not be inspected ({type(error).__name__})."
+
+    def _planning_context(self, objective):
+        """Supply compact durable task context; planning never executes tools."""
+        recent = self.managed_task_manager.list_tasks(include_completed=True)[:10]
+        return {
+            "workspace": str(self.workspace),
+            "objective": objective,
+            "recent_tasks": [
+                {
+                    "task_id": task.task_id,
+                    "goal": task.goal[:500],
+                    "status": task.status.value,
+                    "result_summary": task.result.summary[:500] if task.result else None,
+                }
+                for task in recent
+            ],
+        }
+
+    def create_implementation_plan(self, objective):
+        """Plan an objective and persist it for review; this never dispatches."""
+        return self.plan_coordinator.create_plan(objective)
+
+    def inspect_implementation_plan(self, plan_id):
+        return self.plan_coordinator.inspect_plan(plan_id)
+
+    def approve_implementation_plan(self, plan_id, approved):
+        """Record the explicit decision supplied by the interactive user."""
+        return self.plan_coordinator.approve_plan(plan_id, approved)
+
+    def dispatch_implementation_plan(self, plan_id, timeout_seconds=None):
+        return asyncio.run(self.plan_coordinator.dispatch_plan(plan_id, timeout_seconds))
+
+    def review_implementation_plan(self, plan_id):
+        return self.plan_coordinator.review_plan(plan_id)
+
+    def describe_agents(self):
+        return self.agent_registry.describe_agents()
 
     def safe_path(self, filename):
         requested = Path(filename)
@@ -462,7 +749,7 @@ for an installation. Prefer built-in tools and existing dependencies.
             "deletion, Windows settings, and file access outside this folder "
             "remain outside this approval."
         )
-        approval = input("Type APPROVE to start this plan: ").strip()
+        approval = serialized_input("Type APPROVE to start this plan: ").strip()
         if approval != "APPROVE":
             print("AARAN: Plan not approved. No steps were started.")
             return
@@ -660,6 +947,33 @@ approve        Approve the saved plan once; run all its steps.
 show plan      Display the saved task plan and its progress.
 resume tasks   List unfinished tasks recovered from persistent storage.
 resume <id>    Prepare an unfinished task; inspect it and type approve to resume.
+agent tasks    List AARAN agent tasks.
+agent artifact ID
+               Display a local agent's reviewable changes.patch (never applies it).
+agents         Show agent capabilities, availability and rejection reasons.
+agent use ID   Select an enabled agent for direct task creation.
+agent enable ID on|off
+               Enable or disable a registered agent.
+agent unregister ID
+               Remove an agent registration.
+agent create GOAL
+               Create a saved agent task without dispatching it.
+agent inspect ID / agent history ID
+               Inspect one task or its saved orchestration history.
+agent dispatch ID
+               Request permission-gated dispatch (Codex is currently disabled).
+agent cancel ID / agent recovered
+               Request cancellation or list startup-recovered tasks.
+agent handoff ID AGENT INSTRUCTION
+               Save a bounded, cycle-checked handoff for review.
+coordinate: OBJECTIVE
+               Ask the configured model to create and persist a structured plan.
+plan inspect ID / plan review ID
+               Inspect a saved plan or request a bounded intelligence review.
+plan approve ID / plan decline ID
+               Explicitly approve or decline a persisted implementation plan.
+plan dispatch ID
+               Dispatch approved dependency-ready tasks through registered agents.
 mode observe  Read and plan only; no edits or execution.
 mode assist   Normal chat; ask before file changes.
 mode autonomous
@@ -825,19 +1139,21 @@ def main():
     print("Workspace:", aaran.workspace)
     print("\nAARAN is online.")
     aaran.show_help()
-    try:
-        unfinished = aaran.task_manager.recover_unfinished()
-        if unfinished:
-            print("\nUnfinished tasks recovered:")
-            for task in unfinished:
-                print(f"- {task.task_id} [{task.status.value}] {task.goal}")
-            print("Use 'resume tasks' to review the list, then 'resume <id>' to prepare one safely.")
-    except (OSError, ValueError, PermissionError) as error:
-        print("AARAN: Could not recover saved tasks:", error)
+    recovered = aaran.startup_recovery()
+    if aaran.recovery_error:
+        print("AARAN: Could not fully recover agent tasks:", aaran.recovery_error)
+    interrupted = [
+        task for task in recovered
+        if task.metadata.get("orchestration_state") == "interrupted_restart"
+    ]
+    if interrupted:
+        print("\nInterrupted agent tasks recovered (not restarted):")
+        for task in interrupted:
+            print(f"- {task.task_id} [{task.status.value}] {task.goal}")
 
     while True:
         try:
-            user_input = input("\nYou: ").strip()
+            user_input = serialized_input("\nYou: ").strip()
             lowered = user_input.lower()
 
             if lowered == "exit":
@@ -850,6 +1166,109 @@ def main():
                 continue
             if lowered == "models":
                 aaran.show_models()
+                continue
+            if lowered == "agents":
+                print(json.dumps(aaran.describe_agents(), ensure_ascii=False, indent=2))
+                continue
+            if lowered.startswith("agent use "):
+                agent_id = user_input[len("agent use "):].strip()
+                try:
+                    aaran.agent_registry.select(agent_id)
+                    print("AARAN: Selected agent", agent_id)
+                except Exception as error:
+                    print("AARAN: Agent was not selected:", type(error).__name__)
+                continue
+            if lowered.startswith("agent enable "):
+                parts = user_input.split()
+                if len(parts) != 4 or parts[3].lower() not in {"on", "off"}:
+                    print("AARAN: Use agent enable ID on|off.")
+                else:
+                    try:
+                        aaran.agent_registry.set_enabled(parts[2], parts[3].lower() == "on")
+                        print("AARAN: Agent", parts[2], parts[3].lower())
+                    except Exception as error:
+                        print("AARAN: Agent availability was not changed:", type(error).__name__)
+                continue
+            if lowered.startswith("agent unregister "):
+                try:
+                    aaran.agent_registry.unregister(user_input[len("agent unregister "):].strip())
+                    print("AARAN: Agent registration removed.")
+                except Exception as error:
+                    print("AARAN: Agent was not removed:", type(error).__name__)
+                continue
+            if lowered == "agent tasks":
+                print("AARAN:", aaran.agent_task_list())
+                continue
+            if lowered.startswith("coordinate:"):
+                objective = user_input[len("coordinate:"):].strip()
+                if not objective:
+                    print("AARAN: Provide an objective after 'coordinate:'.")
+                else:
+                    try:
+                        record = aaran.create_implementation_plan(objective)
+                        print(json.dumps(aaran.inspect_implementation_plan(record.task_id), ensure_ascii=False, indent=2))
+                        print("AARAN: Plan saved. No agent was dispatched. Review it, then type 'plan approve ID' and 'plan dispatch ID'.")
+                    except Exception as error:
+                        print("AARAN: Planning failed:", type(error).__name__)
+                continue
+            if lowered.startswith("plan inspect "):
+                try:
+                    print(json.dumps(aaran.inspect_implementation_plan(user_input[len("plan inspect "):].strip()), ensure_ascii=False, indent=2))
+                except Exception as error:
+                    print("AARAN: Plan could not be inspected:", type(error).__name__)
+                continue
+            if lowered.startswith("plan approve ") or lowered.startswith("plan decline "):
+                approve = lowered.startswith("plan approve ")
+                prefix = "plan approve " if approve else "plan decline "
+                try:
+                    record = aaran.approve_implementation_plan(user_input[len(prefix):].strip(), approve)
+                    print("AARAN: Plan decision recorded:", record.metadata.get("plan_state"))
+                    print("No tasks run until you separately issue 'plan dispatch ID'.")
+                except Exception as error:
+                    print("AARAN: Plan decision was not recorded:", type(error).__name__)
+                continue
+            if lowered.startswith("plan dispatch "):
+                try:
+                    outcome = aaran.dispatch_implementation_plan(user_input[len("plan dispatch "):].strip())
+                    print("AARAN:", json.dumps(outcome, ensure_ascii=False, indent=2))
+                except Exception as error:
+                    print("AARAN: Plan dispatch failed:", type(error).__name__)
+                continue
+            if lowered.startswith("plan review "):
+                try:
+                    print("AARAN:", json.dumps(aaran.review_implementation_plan(user_input[len("plan review "):].strip()), ensure_ascii=False, indent=2))
+                except Exception as error:
+                    print("AARAN: Plan review failed:", type(error).__name__)
+                continue
+            if lowered == "agent recovered":
+                print("AARAN:", aaran.agent_task_recovered())
+                continue
+            if lowered.startswith("agent create "):
+                print("AARAN:", aaran.agent_task_create(user_input[len("agent create "):].strip()))
+                continue
+            if lowered.startswith("agent inspect "):
+                print("AARAN:", aaran.agent_task_inspect(user_input[len("agent inspect "):].strip()))
+                continue
+            if lowered.startswith("agent history "):
+                print("AARAN:", aaran.agent_task_history(user_input[len("agent history "):].strip()))
+                continue
+            if lowered.startswith("agent artifact "):
+                print(aaran.agent_task_artifact(user_input[len("agent artifact "):].strip()))
+                continue
+            if lowered.startswith("agent dispatch "):
+                print("AARAN:", aaran.agent_task_dispatch(user_input[len("agent dispatch "):].strip()))
+                continue
+            if lowered.startswith("agent cancel "):
+                print("AARAN:", aaran.agent_task_cancel(user_input[len("agent cancel "):].strip()))
+                continue
+            if lowered.startswith("agent handoff "):
+                parts = user_input.split(maxsplit=3)
+                if len(parts) < 4:
+                    print("AARAN: Use agent handoff ID AGENT INSTRUCTION.")
+                else:
+                    print("AARAN:", aaran.agent_task_handoff(parts[2], parts[3].split(maxsplit=1)[0],
+                                                                  parts[3].split(maxsplit=1)[1]
+                                                                  if len(parts[3].split(maxsplit=1)) > 1 else ""))
                 continue
             if lowered == "codex status":
                 executable = aaran.codex_executor.client.executable
@@ -926,6 +1345,11 @@ def main():
             break
         except Exception as error:
             print("\nAARAN error:", error)
+
+    try:
+        asyncio.run(aaran.task_orchestrator.shutdown())
+    except Exception as error:
+        print("AARAN: Shutdown could not fully settle agent tasks:", type(error).__name__)
 
 
 if __name__ == "__main__":
