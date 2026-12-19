@@ -46,8 +46,13 @@ class ModelRequest:
     max_output_tokens: int = 1024
     tools: list[Any] = field(default_factory=list)
     required_data_boundary: str | None = None
+    response_schema: dict[str, Any] | None = None
 
     def __post_init__(self):
+        if self.response_schema is not None and (
+            not self.json_mode or not isinstance(self.response_schema, dict)
+        ):
+            raise ValueError("A response schema requires JSON mode and an object schema.")
         if self.required_data_boundary not in {None, "local", "remote"}:
             raise ValueError("required_data_boundary must be 'local', 'remote', or None.")
 

@@ -137,11 +137,24 @@ class DevelopmentCLITests(unittest.TestCase):
         transport = Mock()
         transport.list.return_value = {"models": [{"model": "fixture-tag"}]}
 
+        first_bad = True
+
         def chat(**kwargs):
+            nonlocal first_bad
             messages = kwargs["messages"]
             system = messages[0].get("content", "")
             phase = ("agent_tool_use" if kwargs["tools"] else "review"
                      if "Review the supplied" in system else "planning")
+            if phase == "planning" and first_bad:
+                first_bad = False
+                return {"message": {"content": '{status: "ready"}', "thinking": "private reasoning"}}
+            if phase in ("planning", "review"):
+                self.assertIsInstance(kwargs["format"], dict)
+                self.assertIn("num_predict", kwargs["options"])
+            else:
+                self.assertEqual(kwargs["format"], "json")
+            self.assertNotIn("private reasoning", str(messages))
+            self.assertNotIn('{status:', str(messages))
             response = provider_fixture.generate(
                 SimpleNamespace(provider_id="pilot", model_id="pilot"),
                 SimpleNamespace(task_type=phase, messages=messages),
@@ -166,8 +179,8 @@ class DevelopmentCLITests(unittest.TestCase):
         client.assert_called_once_with(
             host="http://127.0.0.1:11434", timeout=60.0, trust_env=False, follow_redirects=False,
         )
-        self.assertEqual(offline.call_count, 5)
-        self.assertEqual(transport.chat.call_count, 4)
+        self.assertEqual(offline.call_count, 6)
+        self.assertEqual(transport.chat.call_count, 5)
         self.assertIn('"ready_for_human_approval": true', output)
         self.assertIn("+++ b/status.txt", output)
         self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
@@ -181,16 +194,39 @@ class DevelopmentCLITests(unittest.TestCase):
             "os.environ", {"OLLAMA_API_KEY": ""}
         ), patch.object(cli, "_ollama_metadata", side_effect=[
             {"cloud": {"disabled": True}}, {"models": [{"model": "fixture:9b"}]},
-            {"cloud": {"disabled": True}},
+            {"cloud": {"disabled": True}}, {"cloud": {"disabled": True}},
         ]):
             code, _, errors, prompt = self.invoke(
                 ["run", "Update files", "--fixture-profile", "paired",
                  "--run-dir", str(self.root), "--ollama-model", "fixture:9b"]
             )
         self.assertEqual((code, prompt.call_count), (2, 0))
+        self.assertIn("[planning: invalid_contract; responses=2]", errors)
         self.assertIn("No changes were applied", errors)
+        self.assertEqual(client.chat.call_count, 2)
+        self.assertEqual(json.loads(self.invoke(["history", str(self.root)])[1]), [])
         self.assertFalse((self.root / "agent-workspaces").exists())
         self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
+
+    def test_reasoning_is_not_used_as_final_json(self):
+        client = Mock()
+        client.list.return_value = {"models": [{"model": "fixture:9b"}]}
+        client.chat.return_value = {"message": {"content": "", "thinking": "private reasoning"}}
+        with patch.dict(sys.modules, {"ollama": SimpleNamespace(Client=Mock(return_value=client))}), patch.dict(
+            "os.environ", {"OLLAMA_API_KEY": ""}
+        ), patch.object(cli, "_ollama_metadata", side_effect=[
+            {"cloud": {"disabled": True}}, {"models": [{"model": "fixture:9b"}]},
+            {"cloud": {"disabled": True}}, {"cloud": {"disabled": True}},
+        ]):
+            code, output, errors, prompt = self.invoke(
+                ["run", "Update files", "--fixture-profile", "paired",
+                 "--run-dir", str(self.root), "--ollama-model", "fixture:9b"]
+            )
+        self.assertEqual((code, prompt.call_count), (2, 0))
+        self.assertNotIn("Plan ID", output)
+        self.assertIn("[planning: missing_final_json; responses=2]", errors)
+        self.assertNotIn("private reasoning", errors)
+        self.assertEqual(client.chat.call_count, 2)
 
     def test_preflight_checks_loopback_metadata_only(self):
         offline, tags = Mock(), Mock()
