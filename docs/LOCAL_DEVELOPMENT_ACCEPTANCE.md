@@ -130,3 +130,39 @@ A zero exit code from a standalone `inspect` command is not evidence that a
 proposal verified. A metadata preflight pass is not evidence of inference.
 If the script stops, preserve the run directory for diagnosis and report
 the first failing step, without sharing private prompts, paths or logs.
+
+## Python runner for the corrected local pilot
+
+If the PowerShell script is blocked by execution policy, use the Python
+runner. It does not change execution policy or run generated code.
+Use a fresh checkout of the review branch and a Python environment with
+the Ollama client already installed. Check the full reviewed commit from
+the pull request before using its runner. From a PowerShell terminal:
+
+```powershell
+$Reviewed = Read-Host "Full reviewed commit from the pull request"
+$Checkout = Join-Path $env:TEMP ("aaran-structured-" + [guid]::NewGuid().ToString("N"))
+git clone --single-branch --branch dev/ollama-structured-recovery https://github.com/lukapuka0/AARAN.git $Checkout
+if ($LASTEXITCODE -ne 0) { throw "Clone failed" }
+if ((git -C $Checkout rev-parse HEAD) -ne $Reviewed) { throw "Commit did not match" }
+Set-Location $Checkout
+$Python = Read-Host "Full path to the Python executable that passed Ollama preflight"
+& $Python -B .\scripts\accept_local_windows.py --expected-commit $Reviewed --model "<exact-installed-tag>"
+```
+
+Use the same exact installed tag you validated; a different installed
+Qwen or Gemma tag can be passed without changing the runner. If a model
+cannot satisfy structured planning or native tools, the pilot records
+a failure rather than falling back to simulated inference. Review and
+answer each approval interactively. Send the final PASS line or the first
+stage/category error; a separate successful inference test alone does not
+prove this workflow.
+
+The original run ended before a saved plan or permission prompt. The
+model's raw response was not captured, so invalid JSON, an incomplete plan,
+an unavailable route, and other early request failures must be distinguished.
+The corrected CLI prints bounded diagnostics without exposing model text
+or reasoning. Ollama receives a [JSON schema](https://docs.ollama.com/capabilities/structured-outputs)
+on plan and review turns, not on tool turns. The pilot retries an invalid
+final response once on the local route using a fixed correction prompt.
+The validator still checks plan semantics before any approval or dispatch.

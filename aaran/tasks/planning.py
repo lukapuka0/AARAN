@@ -1,6 +1,7 @@
 """Provider-neutral planning, plan persistence, approval, and review services."""
 
 import json
+from copy import deepcopy
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -149,23 +150,136 @@ def _string_tuple(value, label):
     return tuple(item.strip() for item in value if item.strip())
 
 
+class StructuredResponseError(PlanValidationError):
+    """Safe category for a rejected final structured response."""
+
+    def __init__(self, stage, category, attempts):
+        self.stage = stage
+        self.category = category
+        self.attempts = attempts
+        super().__init__(f"{stage}: {category} after {attempts} response(s)")
+
+
+_TEXT = {"type": "string", "minLength": 1}
+_LIST = {"type": "array", "items": _TEXT}
+_TASK_LIST_FIELDS = (
+    "dependencies", "required_agent_capabilities", "expected_deliverables",
+    "completion_criteria", "sensitive_operations", "approval_requirements",
+)
+_PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "objective": _TEXT,
+        "tasks": {
+            "type": "array", "minItems": 1, "maxItems": 30,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,50}$"},
+                    "description": _TEXT,
+                    **{name: _LIST for name in _TASK_LIST_FIELDS},
+                },
+                "required": ["task_id", "description", "required_agent_capabilities"],
+                "additionalProperties": False,
+            },
+        },
+        "risks": _LIST, "uncertainties": _LIST,
+    },
+    "required": ["objective", "tasks"],
+    "additionalProperties": False,
+}
+_REVIEW_LIST_FIELDS = (
+    "findings", "missing_deliverables", "potential_problems", "recommended_corrections", "uncertainties",
+)
+_REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "overall_status": {"type": "string", "enum": ["complete", "incomplete", "uncertain"]},
+        **{name: _LIST for name in _REVIEW_LIST_FIELDS},
+        "recommended_handoff": {"anyOf": [
+            {"type": "null"},
+            {"type": "object", "properties": {
+                "task_id": _TEXT, "agent_capabilities": _LIST, "reason": _TEXT,
+            }, "required": ["task_id", "agent_capabilities", "reason"], "additionalProperties": False},
+        ]},
+    },
+    "required": ["overall_status"],
+    "additionalProperties": False,
+}
+
+
+def _decode_final_json(text):
+    if not isinstance(text, str) or len(text) > 240_000:
+        raise ValueError("missing_or_oversized_final_content")
+    return json.loads(text)
+
+
 class PlanningService:
     """Ask the configured model router for a structured plan; never execute tools."""
 
     PLAN_SYSTEM_PROMPT = """Create a conservative implementation plan for the supplied objective and context.
 Return JSON only with this shape:
-{"objective":"...","tasks":[{"task_id":"short-unique-id","description":"...","dependencies":[],"required_agent_capabilities":[],"expected_deliverables":[],"completion_criteria":[],"sensitive_operations":[],"approval_requirements":[]}],"relevant_context":{},"risks":[],"uncertainties":[]}
+{"objective":"...","tasks":[{"task_id":"short-unique-id","description":"...","dependencies":[],"required_agent_capabilities":[],"expected_deliverables":[],"completion_criteria":[],"sensitive_operations":[],"approval_requirements":[]}],"risks":[],"uncertainties":[]}
 Use 1 to 30 concrete tasks. Dependencies refer to task_id values in this plan. Identify sensitive operations and required approvals explicitly. Never claim an approval was granted. Do not invoke tools or perform work."""
 
     REVIEW_SYSTEM_PROMPT = """Review the supplied plan and recorded agent results against each task's completion criteria and expected deliverables.
 Return JSON only: {"overall_status":"complete|incomplete|uncertain","findings":[],"missing_deliverables":[],"potential_problems":[],"recommended_corrections":[],"recommended_handoff":null,"uncertainties":[]}.
 recommended_handoff is null or an object with task_id, agent_capabilities, and reason. Do not execute tools, change results, grant approval, or claim evidence that is not present."""
 
-    def __init__(self, model_router, context_provider=None):
+    def __init__(self, model_router, context_provider=None, *, local_repair=False, single_coding_task=False):
         if model_router is None:
             raise ValueError("Planning requires the configured ModelRouter.")
         self.model_router = model_router
         self.context_provider = context_provider
+        self.local_repair = local_repair
+        self.single_coding_task = single_coding_task
+
+    def _request_structured(self, stage, system, payload, schema, validate, max_tokens):
+        # Never resend invalid output or reasoning, only trusted retry instructions.
+        attempts = 2 if self.local_repair else 1
+        repair_text = (
+            " The previous response was unusable. Return exactly one JSON object matching the schema. "
+            "Do not include markdown, reasoning, commentary, or tool calls."
+        )
+        for attempt in range(1, attempts + 1):
+            response = self.model_router.complete(ModelRequest(
+                messages=[
+                    {"role": "system", "content": system + (repair_text if attempt > 1 else "")},
+                    {"role": "user", "content": payload},
+                ],
+                task_type=stage, required_capabilities=frozenset({"chat", "json_output"}),
+                sensitive=True, json_mode=True, max_output_tokens=max_tokens,
+                required_data_boundary="local" if self.local_repair else None,
+                response_schema=deepcopy(schema),
+            ))
+            category = "unexpected_tool_calls"
+            if not response.tool_calls:
+                try:
+                    result = _decode_final_json(response.text)
+                except (ValueError, RecursionError):
+                    category = "missing_final_json" if not response.text else "invalid_json"
+                else:
+                    try:
+                        return validate(result)
+                    except (PlanValidationError, UnicodeError, RecursionError):
+                        category = "invalid_contract"
+        raise StructuredResponseError(stage, category, attempts)
+
+    def _validate_plan_response(self, decoded):
+        if not isinstance(decoded, dict) or not isinstance(decoded.get("objective"), str):
+            raise PlanValidationError("Plan requires an objective string.")
+        raw_tasks = decoded.get("tasks")
+        if (not isinstance(raw_tasks, list) or not 1 <= len(raw_tasks) <= 30 or any(
+            not isinstance(item, dict) or not isinstance(item.get("task_id"), str)
+            or not isinstance(item.get("description"), str) for item in raw_tasks
+        )):
+            raise PlanValidationError("Plan requires task objects with string IDs and descriptions.")
+        decoded = dict(decoded)
+        decoded.pop("plan_id", None)
+        plan = ImplementationPlan.from_dict(decoded)
+        if self.single_coding_task and (len(plan.tasks) != 1 or "coding" not in plan.tasks[0].required_agent_capabilities):
+            raise PlanValidationError("Plan does not meet the application scope.")
+        return plan
 
     def create_plan(self, objective, relevant_context=None):
         if not isinstance(objective, str) or not objective.strip():
@@ -177,22 +291,18 @@ recommended_handoff is null or an object with task_id, agent_capabilities, and r
             {"objective": objective, "relevant_context": relevant_context},
             ensure_ascii=False,
         )
-        response = self.model_router.complete(ModelRequest(
-            messages=[
-                {"role": "system", "content": self.PLAN_SYSTEM_PROMPT},
-                {"role": "user", "content": user_payload},
-            ],
-            task_type="planning",
-            required_capabilities=frozenset({"chat", "json_output"}),
-            json_mode=True,
-            sensitive=True,
-            max_output_tokens=4000,
-        ))
-        try:
-            decoded = json.loads(response.text)
-        except (TypeError, json.JSONDecodeError) as error:
-            raise PlanValidationError("The selected model did not return valid plan JSON.") from error
-        plan = ImplementationPlan.from_dict(decoded)
+        schema = deepcopy(_PLAN_SCHEMA)
+        if self.single_coding_task:
+            schema["properties"]["tasks"]["maxItems"] = 1
+            schema["properties"]["tasks"]["items"]["properties"]["required_agent_capabilities"] = {
+                "type": "array", "items": _TEXT, "minItems": 1,
+            }
+        system = self.PLAN_SYSTEM_PROMPT
+        if self.single_coding_task:
+            system += " For this pilot return exactly one task and include coding in its required_agent_capabilities."
+        plan = self._request_structured(
+            "planning", system, user_payload, schema, self._validate_plan_response, 4000,
+        )
         if plan.objective.strip() != objective.strip():
             plan = ImplementationPlan(
                 objective=objective.strip(), tasks=plan.tasks,
@@ -209,26 +319,16 @@ recommended_handoff is null or an object with task_id, agent_capabilities, and r
 
     def review(self, plan, task_results):
         plan = plan if isinstance(plan, ImplementationPlan) else ImplementationPlan.from_dict(plan)
-        response = self.model_router.complete(ModelRequest(
-            messages=[
-                {"role": "system", "content": self.REVIEW_SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps({
-                    "plan": plan.to_dict(), "task_results": task_results,
-                }, ensure_ascii=False)},
-            ],
-            task_type="review",
-            required_capabilities=frozenset({"chat", "json_output"}),
-            json_mode=True,
-            sensitive=True,
-            max_output_tokens=3000,
-        ))
-        try:
-            result = json.loads(response.text)
-        except (TypeError, json.JSONDecodeError) as error:
-            raise PlanValidationError("The selected model did not return valid review JSON.") from error
-        if not isinstance(result, dict) or result.get("overall_status") not in {"complete", "incomplete", "uncertain"}:
+        payload = json.dumps({"plan": plan.to_dict(), "task_results": task_results}, ensure_ascii=False)
+        return self._request_structured(
+            "review", self.REVIEW_SYSTEM_PROMPT, payload, _REVIEW_SCHEMA, self._validate_review, 3000,
+        )
+
+    @staticmethod
+    def _validate_review(result):
+        if not isinstance(result, dict) or result.get("overall_status") not in ("complete", "incomplete", "uncertain"):
             raise PlanValidationError("Review JSON has an invalid overall_status.")
-        for key in ("findings", "missing_deliverables", "potential_problems", "recommended_corrections", "uncertainties"):
+        for key in _REVIEW_LIST_FIELDS:
             result[key] = list(_string_tuple(result.get(key, []), key))
         handoff = result.get("recommended_handoff")
         if handoff is not None and not isinstance(handoff, dict):

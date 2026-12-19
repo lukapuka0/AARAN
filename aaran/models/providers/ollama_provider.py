@@ -66,18 +66,27 @@ class OllamaProvider(ModelProvider):
     def generate(self, model_spec, request):
         started = time.monotonic()
         try:
+            # Schema applies to final text on plan/review requests, never tool calls.
+            if request.tools and request.response_schema is not None:
+                raise ModelProviderError(self.provider_id, "Structured schemas are not supported on tool turns.")
             response = self.client.chat(
                 model=model_spec.model_name,
                 messages=request.messages,
                 tools=request.tools or None,
                 think=False,
-                format="json" if request.json_mode else "",
+                format=(request.response_schema if request.response_schema is not None
+                        else "json" if request.json_mode else ""),
+                **({"options": {"num_predict": request.max_output_tokens}}
+                   if request.response_schema is not None else {}),
             )
+        except ModelProviderError:
+            raise
         except Exception as error:
             raise ModelProviderError(self.provider_id, f"local request failed ({type(error).__name__})", retryable=True) from None
         message = _field(response, "message")
         if not isinstance(message, dict) and message is None:
             raise ModelProviderError(self.provider_id, "local response has no message object")
+        # Ollama exposes reasoning separately as message.thinking. Never parse it.
         content = _field(message, "content", "")
         if content is None:
             content = ""
