@@ -51,3 +51,8 @@ candidate.
 ```sh
 python -B -m unittest discover -s tests -p test_verified_review_handoff.py -v
 ```
+
+Staged text diffs use LF as the line delimiter and explicitly mark a
+missing final newline. A CR or Unicode separator inside a line is not a
+separate Git line. The byte-level artifact and receipt retain these
+details; no patch is applied by the verifier.
