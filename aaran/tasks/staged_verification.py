@@ -61,8 +61,8 @@ class StagedPatchVerifier:
         self._manager.save_managed_task(task)
         return dict(receipt)
 
-    def status(self, task_id, check_id):
-        """Check evidence against current bytes and dispatch; not apply approval."""
+    def status(self, task_id, check_id, *, expected_receipt=None):
+        """Check current bytes and optionally the exact saved review receipt."""
         if check_id not in self._checks:
             raise KeyError(check_id)
         try:
@@ -75,6 +75,8 @@ class StagedPatchVerifier:
             outcome = saved.get("outcome")
             if outcome not in ("passed", "failed"):
                 return outcome if outcome in ("denied", "timed_out", "error") else "missing"
+            if expected_receipt is not None and expected_receipt != saved:
+                return "stale"
             data = self._read_candidate(task_id, agent_id, dispatch_id)
             # Fail closed if the trusted task store changed during the reread.
             latest = self._manager.load_managed_task(task_id)
