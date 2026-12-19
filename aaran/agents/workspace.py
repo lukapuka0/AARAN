@@ -37,6 +37,7 @@ _MAX_FILE_BYTES = 8 * 1024 * 1024
 _MAX_TREE_BYTES = 128 * 1024 * 1024
 _MAX_FILES = 10000
 _MAX_TOOL_FILE_BYTES = 1 * 1024 * 1024
+_MAX_LIST_ENTRIES = 2000
 
 
 def _reparse(path: Path):
@@ -322,6 +323,12 @@ class TaskWorkspace:
             if not directory.is_dir():
                 raise AgentWorkspaceError("Requested workspace path is not a directory.")
             output = []
+
+            def append_entry(entry):
+                if len(output) >= _MAX_LIST_ENTRIES:
+                    raise AgentWorkspaceError("Workspace listing exceeds the supported limit.")
+                output.append(entry)
+
             for current, dirnames, filenames in os.walk(directory, topdown=True, followlinks=False):
                 base = Path(current)
                 retained = []
@@ -330,15 +337,13 @@ class TaskWorkspace:
                     if _reparse(item):
                         raise AgentWorkspaceError("Workspace contains a linked directory.")
                     retained.append(name)
-                    output.append(item.relative_to(self.root).as_posix() + "/")
+                    append_entry(item.relative_to(self.root).as_posix() + "/")
                 dirnames[:] = retained
                 for name in filenames:
                     item = base / name
                     if _reparse(item):
                         raise AgentWorkspaceError("Workspace contains a linked file.")
-                    output.append(item.relative_to(self.root).as_posix())
-                    if len(output) > 2000:
-                        raise AgentWorkspaceError("Workspace listing exceeds the supported limit.")
+                    append_entry(item.relative_to(self.root).as_posix())
             result = sorted(output)
         except Exception as error:
             self._emit_operation_outcome(request_id, "list", directory, "failed", error)
