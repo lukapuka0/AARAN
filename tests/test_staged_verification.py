@@ -149,7 +149,7 @@ class StagedPatchVerificationTests(unittest.TestCase):
 
         def read_patch(task_id, agent_id, dispatch_id):
             self.assertEqual((agent_id, dispatch_id), ("local", "first"))
-            return local.read_artifact(task_id).encode("utf-8")
+            return local.read_artifact_bytes(task_id)
 
         task = self.manager.load_managed_task(self.task_id)
         task.agent_runs[-1]["agent_id"] = "local"
@@ -161,3 +161,17 @@ class StagedPatchVerificationTests(unittest.TestCase):
         with patch.object(permissions, "authorize_path", return_value=False):
             self.assertEqual(verifier.status(self.task_id, "fixture-v1"), "denied")
         self.assertEqual(source.read_text(encoding="utf-8"), "original\n")
+
+    def test_workspace_and_patch_preserve_literal_newlines(self):
+        project = self.root / "source"
+        project.mkdir()
+        (project / "message.txt").write_bytes(b"old\r\n")
+        staging = self.root / "staging"
+        permissions = PermissionManager(mode="autonomous")
+        workspace = TaskWorkspace.create_or_open(self.task_id, project, staging, permissions)
+        workspace.write_file("message.txt", "ready\n")
+        self.assertEqual((workspace.root / "message.txt").read_bytes(), b"ready\n")
+        workspace.create_change_set()
+        local = LocalModelAgent(object(), permissions, project, staging)
+        self.assertTrue(local.read_artifact_bytes(self.task_id).endswith(b"-old\r\n+ready\n"))
+        self.assertTrue(local.read_artifact(self.task_id).endswith("-old\n+ready\n"))
