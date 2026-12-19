@@ -613,6 +613,33 @@ class LocalAgentTests(unittest.TestCase):
         workspace = Path(result.metadata["workspace"])
         self.assertFalse((workspace / "late.txt").exists())
 
+    def test_reopen_preserves_a_baseline_at_current_limits(self):
+        data = (self.source / "readme.txt").read_bytes()
+        TaskWorkspace.create_or_open("reopen-limit", self.source, self.workspaces, self.permissions)
+        with patch("aaran.agents.workspace._MAX_FILES", 1), patch(
+            "aaran.agents.workspace._MAX_FILE_BYTES", len(data)
+        ), patch("aaran.agents.workspace._MAX_TREE_BYTES", len(data)):
+            reopened = TaskWorkspace.create_or_open(
+                "reopen-limit", self.source, self.workspaces, self.permissions,
+            )
+        self.assertEqual(reopened.baseline, {"readme.txt": data})
+
+    def test_reopen_respects_updated_snapshot_budgets_and_preserves_history(self):
+        (self.source / "notes.txt").write_bytes(b"notes")
+        task = "saved-budget"
+        original = TaskWorkspace.create_or_open(task, self.source, self.workspaces, self.permissions)
+        expected = dict(original.baseline)
+        for setting, limit, message in (
+            ("_MAX_FILES", 1, "file limit"),
+            ("_MAX_FILE_BYTES", 4, "byte limit"),
+            ("_MAX_TREE_BYTES", len(expected["readme.txt"]), "byte limit"),
+        ):
+            with self.subTest(setting=setting), patch(f"aaran.agents.workspace.{setting}", limit):
+                with self.assertRaisesRegex(AgentWorkspaceError, message):
+                    TaskWorkspace.create_or_open(task, self.source, self.workspaces, self.permissions)
+        reopened = TaskWorkspace.create_or_open(task, self.source, self.workspaces, self.permissions)
+        self.assertEqual(reopened.baseline, expected)
+
     def test_workspace_creation_rejects_parent_inside_live_project_without_side_effect(self):
         nested = self.source / "should-not-be-created"
         with self.assertRaises(AgentWorkspaceError):
