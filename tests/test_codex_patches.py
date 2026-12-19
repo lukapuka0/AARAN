@@ -93,7 +93,7 @@ class PatchHarness(unittest.TestCase):
                 _safe_target(self.root, ambiguous, allow_missing=True)
 
     def test_casefold_colliding_proposal_paths_are_rejected(self):
-        (self.root / "alpha.txt").write_text("old", encoding="utf-8")
+        # Both spellings are valid additions on either filesystem.
         (self.work / "alpha.txt").write_text("new", encoding="utf-8")
         proposal = self.proposal()
         change = proposal.changes[0]

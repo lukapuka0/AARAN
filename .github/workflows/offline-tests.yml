@@ -1,0 +1,43 @@
+name: Offline regression tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '**.py'
+      - 'config/**'
+      - 'requirements-test.txt'
+      - '.github/workflows/offline-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    # Standard hosted runners are free for public repositories. If visibility
+    # changes, do not start hosted jobs until the owner approves a cost policy.
+    if: ${{ github.event.repository.private == false }}
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python-version: '3.12'
+          - os: windows-2025
+            python-version: '3.12'
+          - os: windows-2025
+            python-version: '3.14'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: python -m pip install --only-binary=:all: -r requirements-test.txt
+      - name: Run offline regression suite
+        run: python -B -m unittest discover -s tests -v
