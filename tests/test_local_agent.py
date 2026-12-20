@@ -146,6 +146,30 @@ class LocalAgentTests(unittest.TestCase):
         self.assertFalse((self.root / "outside.txt").exists())
         self.assertFalse((self.source / "security.py").read_text(encoding="utf-8") == "blocked")
 
+    def test_root_listing_aliases_keep_permission_and_file_path_checks(self):
+        workspace = TaskWorkspace.create_or_open(
+            "root-list", self.source, self.workspaces, PermissionManager(mode="assist")
+        )
+        events = []
+        workspace.on_permission_event = lambda kind, payload: events.append((kind, payload))
+        for alias in ("", ".", "./"):
+            with self.subTest(alias=alias):
+                events.clear()
+                self.assertEqual(workspace.list_files(alias), ["readme.txt"])
+                requests = [payload for kind, payload in events if kind == "permission_request"]
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["operation_type"], "list")
+                self.assertEqual(Path(requests[0]["target_path"]), workspace.root)
+        for relative in (".", "./", "././", "../", "/"):
+            with self.subTest(relative=relative):
+                with self.assertRaises(AgentWorkspaceError):
+                    workspace.read_file(relative)
+                with self.assertRaises(AgentWorkspaceError):
+                    workspace.write_file(relative, "blocked")
+        with patch.object(workspace.permissions, "authorize_task_path", return_value=False):
+            with self.assertRaises(PermissionError):
+                workspace.list_files(".")
+
     def test_listing_relative_directory_requests_permission_once(self):
         permissions = PermissionManager(mode="assist")
         workspace = TaskWorkspace.create_or_open(
