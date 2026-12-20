@@ -166,3 +166,12 @@ or reasoning. Ollama receives a [JSON schema](https://docs.ollama.com/capabiliti
 on plan and review turns, not on tool turns. The pilot retries an invalid
 final response once on the local route using a fixed correction prompt.
 The validator still checks plan semantics before any approval or dispatch.
+
+### Guided plan for the paired local runner
+
+The runner requests a structured staging-only proposal: one task ID and the
+exact two file edits, including their known starting text and final newlines.
+A plan with a wrong starting value or additional actions is rejected before
+any permission prompt. The model still generates the plan and performs the
+staged edits after approval. Rejections report a fixed code for each attempt,
+not the model response. A live pass still requires verified reopen.

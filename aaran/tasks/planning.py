@@ -150,13 +150,20 @@ def _string_tuple(value, label):
     return tuple(item.strip() for item in value if item.strip())
 
 
+class _ContractMismatch(PlanValidationError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
 class StructuredResponseError(PlanValidationError):
     """Safe category for a rejected final structured response."""
 
-    def __init__(self, stage, category, attempts):
+    def __init__(self, stage, category, attempts, reasons=()):
         self.stage = stage
         self.category = category
         self.attempts = attempts
+        self.reasons = tuple(reasons)
         super().__init__(f"{stage}: {category} after {attempts} response(s)")
 
 
@@ -226,13 +233,15 @@ Use 1 to 30 concrete tasks. Dependencies refer to task_id values in this plan. I
 Return JSON only: {"overall_status":"complete|incomplete|uncertain","findings":[],"missing_deliverables":[],"potential_problems":[],"recommended_corrections":[],"recommended_handoff":null,"uncertainties":[]}.
 recommended_handoff is null or an object with task_id, agent_capabilities, and reason. Do not execute tools, change results, grant approval, or claim evidence that is not present."""
 
-    def __init__(self, model_router, context_provider=None, *, local_repair=False, single_coding_task=False):
+    def __init__(self, model_router, context_provider=None, *, local_repair=False, single_coding_task=False,
+                 staged_text_changes=()):
         if model_router is None:
             raise ValueError("Planning requires the configured ModelRouter.")
         self.model_router = model_router
         self.context_provider = context_provider
         self.local_repair = local_repair
         self.single_coding_task = single_coding_task
+        self.staged_text_changes = tuple(staged_text_changes)
 
     def _request_structured(self, stage, system, payload, schema, validate, max_tokens):
         # Never resend invalid output or reasoning, only trusted retry instructions.
@@ -241,6 +250,7 @@ recommended_handoff is null or an object with task_id, agent_capabilities, and r
             " The previous response was unusable. Return exactly one JSON object matching the schema. "
             "Do not include markdown, reasoning, commentary, or tool calls."
         )
+        reasons = []
         for attempt in range(1, attempts + 1):
             response = self.model_router.complete(ModelRequest(
                 messages=[
@@ -261,25 +271,70 @@ recommended_handoff is null or an object with task_id, agent_capabilities, and r
                 else:
                     try:
                         return validate(result)
+                    except _ContractMismatch as error:
+                        category = "invalid_contract"
+                        reasons.append(error.reason)
+                        continue
                     except (PlanValidationError, UnicodeError, RecursionError):
                         category = "invalid_contract"
-        raise StructuredResponseError(stage, category, attempts)
+            reasons.append(category)
+        raise StructuredResponseError(stage, category, attempts, reasons)
 
     def _validate_plan_response(self, decoded):
         if not isinstance(decoded, dict) or not isinstance(decoded.get("objective"), str):
-            raise PlanValidationError("Plan requires an objective string.")
+            raise _ContractMismatch("objective_missing_or_invalid")
         raw_tasks = decoded.get("tasks")
         if (not isinstance(raw_tasks, list) or not 1 <= len(raw_tasks) <= 30 or any(
             not isinstance(item, dict) or not isinstance(item.get("task_id"), str)
             or not isinstance(item.get("description"), str) for item in raw_tasks
         )):
-            raise PlanValidationError("Plan requires task objects with string IDs and descriptions.")
+            raise _ContractMismatch("task_list_or_fields_invalid")
         decoded = dict(decoded)
         decoded.pop("plan_id", None)
         plan = ImplementationPlan.from_dict(decoded)
-        if self.single_coding_task and (len(plan.tasks) != 1 or "coding" not in plan.tasks[0].required_agent_capabilities):
-            raise PlanValidationError("Plan does not meet the application scope.")
+        if self.single_coding_task and len(plan.tasks) != 1:
+            raise _ContractMismatch("expected_one_task")
+        if self.single_coding_task and "coding" not in plan.tasks[0].required_agent_capabilities:
+            raise _ContractMismatch("coding_capability_missing")
         return plan
+
+    def _plan_staged_text(self, objective, context):
+        expected = [{"path": path, "before": before, "after": after}
+                    for path, before, after in self.staged_text_changes]
+        fields = {"task_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,50}$"}}
+        fields["edits"] = {"type": "array", "minItems": len(expected), "maxItems": len(expected),
+                           "items": {"anyOf": [
+                               {"type": "object", "properties": {
+                                   key: {"type": "string", "enum": [value]} for key, value in entry.items()
+                               }, "required": list(entry), "additionalProperties": False}
+                               for entry in expected
+                           ]}}
+        schema = {"type": "object", "properties": fields, "required": list(fields),
+                  "additionalProperties": False}
+
+        def validate(raw):
+            if not isinstance(raw, dict) or set(raw) != {"task_id", "edits"}:
+                raise _ContractMismatch("staged_edit_plan_fields_invalid")
+            task_id = raw["task_id"]
+            if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,50}", task_id):
+                raise _ContractMismatch("task_id_invalid")
+            if (not isinstance(raw["edits"], list) or len(raw["edits"]) != len(expected)
+                    or any(raw["edits"].count(edit) != 1 for edit in expected)):
+                raise _ContractMismatch("staged_edits_do_not_match_fixture")
+            task = PlannedTask(
+                task_id, context["policy"] + " Use only staging file tools. Do not create or execute a script.",
+                required_agent_capabilities=("coding",),
+                expected_deliverables=tuple(edit["path"] for edit in expected),
+                completion_criteria=("Use the exact approved file contents, including final newlines.",),
+            )
+            return ImplementationPlan(objective, (task,), relevant_context=context)
+
+        system = ("Plan one staging-only task by returning a task_id and an edits array. "
+                  "Copy each authorised path and its exact before and after text, including the final newline, "
+                  "once in the array. Return JSON only with those fields. "
+                  "No script, shell, commands, execution, or application of changes is allowed.")
+        payload = json.dumps({"objective": objective, "authorised_edits": expected}, ensure_ascii=False)
+        return self._request_structured("planning", system, payload, schema, validate, 1500)
 
     def create_plan(self, objective, relevant_context=None):
         if not isinstance(objective, str) or not objective.strip():
@@ -287,6 +342,8 @@ recommended_handoff is null or an object with task_id, agent_capabilities, and r
         if relevant_context is None and self.context_provider is not None:
             relevant_context = self.context_provider(objective)
         relevant_context = dict(relevant_context or {})
+        if self.staged_text_changes:
+            return self._plan_staged_text(objective, relevant_context)
         user_payload = json.dumps(
             {"objective": objective, "relevant_context": relevant_context},
             ensure_ascii=False,
