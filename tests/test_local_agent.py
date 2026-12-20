@@ -613,6 +613,50 @@ class LocalAgentTests(unittest.TestCase):
         workspace = Path(result.metadata["workspace"])
         self.assertFalse((workspace / "late.txt").exists())
 
+    def test_explicit_source_selection_checks_only_selected_reads(self):
+        nested = self.source / "docs"
+        nested.mkdir()
+        (nested / "guide.txt").write_bytes(b"guide")
+        (self.source / "unrelated.txt").write_bytes(b"not selected")
+        with patch.object(self.permissions, "authorize_path", wraps=self.permissions.authorize_path) as authorize:
+            selected = TaskWorkspace.create_or_open(
+                "selected", self.source, self.workspaces, self.permissions,
+                source_paths=("readme.txt", "docs/guide.txt"),
+            )
+        self.assertEqual(selected.baseline, {"readme.txt": (self.source / "readme.txt").read_bytes(),
+                                             "docs/guide.txt": b"guide"})
+        self.assertEqual({call.args[0].relative_to(self.source).as_posix() for call in authorize.call_args_list},
+                         {"readme.txt", "docs/guide.txt"})
+        self.assertTrue(all(call.args[2] == "read" for call in authorize.call_args_list))
+        self.assertFalse((selected.root / "unrelated.txt").exists())
+        self.assertFalse((selected.root / "security.py").exists())
+        with self.assertRaisesRegex(AgentWorkspaceError, "new task workspace"):
+            TaskWorkspace.create_or_open("selected", self.source, self.workspaces, self.permissions,
+                                         source_paths=("unrelated.txt",))
+        reopened = TaskWorkspace.create_or_open("selected", self.source, self.workspaces, self.permissions)
+        self.assertEqual(reopened.baseline, selected.baseline)
+
+    def test_selection_rejects_unsupported_paths_before_permission_checks(self):
+        for paths in ((), ("security.py",), ("readme.txt", "README.txt"), ("./readme.txt",)):
+            with self.subTest(paths=paths), patch.object(self.permissions, "authorize_path") as authorize:
+                with self.assertRaises(AgentWorkspaceError):
+                    TaskWorkspace.create_or_open("unsupported-selected", self.source, self.workspaces,
+                                                 self.permissions, source_paths=paths)
+                authorize.assert_not_called()
+        self.assertFalse(self.workspaces.exists())
+
+    def test_selected_import_is_all_or_nothing_and_does_not_grant_read_permission(self):
+        with self.assertRaisesRegex(AgentWorkspaceError, "Every selected path"):
+            TaskWorkspace.create_or_open("missing-selected", self.source, self.workspaces, self.permissions,
+                                         source_paths=("readme.txt", "missing.txt"))
+        with patch.object(self.permissions, "authorize_path", return_value=False):
+            with self.assertRaises(PermissionError):
+                TaskWorkspace.create_or_open("denied-selected", self.source, self.workspaces, self.permissions,
+                                             source_paths=("readme.txt",))
+        self.assertFalse((self.workspaces / "missing-selected").exists())
+        self.assertFalse((self.workspaces / "denied-selected").exists())
+        self.assertEqual((self.source / "readme.txt").read_text(), "original\n")
+
     def test_reopen_preserves_a_baseline_at_current_limits(self):
         data = (self.source / "readme.txt").read_bytes()
         TaskWorkspace.create_or_open("reopen-limit", self.source, self.workspaces, self.permissions)

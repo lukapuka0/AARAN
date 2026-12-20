@@ -86,6 +86,25 @@ def _safe_relative(relative, allow_protected=False):
     return path
 
 
+def _selected_source_paths(source_paths):
+    if not isinstance(source_paths, (list, tuple)) or not 1 <= len(source_paths) <= 16:
+        raise AgentWorkspaceError("Select between 1 and 16 project files.")
+    selected = set()
+    seen = set()
+    for raw in source_paths:
+        path = _safe_relative(raw)
+        if (path.as_posix() != raw or _protected(raw)
+                or any(_skip_name(part, index < len(path.parts) - 1)
+                       for index, part in enumerate(path.parts))):
+            raise AgentWorkspaceError("Select only canonical, supported project file paths.")
+        key = raw.casefold()
+        if key in seen:
+            raise AgentWorkspaceError("Selected project paths must be unique.")
+        seen.add(key)
+        selected.add(raw)
+    return frozenset(selected)
+
+
 class TaskWorkspace:
     """An isolated project snapshot with confined, permission-checked file tools."""
 
@@ -140,7 +159,14 @@ class TaskWorkspace:
         return request_id
 
     @classmethod
-    def create_or_open(cls, task_id, source_root, workspace_parent, permissions, on_permission_event=None):
+    def create_or_open(cls, task_id, source_root, workspace_parent, permissions, on_permission_event=None,
+                       *, source_paths=None):
+        """Open a task, or import a trusted caller's explicit file selection once.
+
+        Selection narrows source imports only. It does not authorize file
+        reads, grant tool permissions, or allow changes to the live source.
+        """
+        selected = _selected_source_paths(source_paths) if source_paths is not None else None
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", str(task_id)):
             raise AgentWorkspaceError("Invalid AARAN task id for workspace assignment.")
         source = Path(source_root).absolute()
@@ -167,10 +193,12 @@ class TaskWorkspace:
             raise AgentWorkspaceError("Staging workspaces must be separate from the assigned project.")
         task_directory = parent / str(task_id)
         if task_directory.exists():
+            if selected is not None:
+                raise AgentWorkspaceError("An explicit source selection requires a new task workspace.")
             return cls._open(task_directory, source, permissions, on_permission_event)
         task_directory.mkdir()
         try:
-            baseline = cls._copy_source(source, task_directory / "baseline", permissions)
+            baseline = cls._copy_source(source, task_directory / "baseline", permissions, selected)
             working_root = task_directory / "workspace"
             working_root.mkdir()
             for relative, content in baseline.items():
@@ -183,15 +211,19 @@ class TaskWorkspace:
             raise
 
     @classmethod
-    def _copy_source(cls, source, target_root, permissions):
+    def _copy_source(cls, source, target_root, permissions, selected=None):
         target_root.mkdir(parents=True, exist_ok=False)
         baseline = {}
         total = 0
+        selected_parents = ({parent.as_posix() for path in selected
+                             for parent in PurePosixPath(path).parents} if selected is not None else None)
         for current, dirnames, filenames in os.walk(source, topdown=True, followlinks=False):
             current_path = Path(current)
             retained = []
             for name in dirnames:
                 item = current_path / name
+                if selected_parents is not None and item.relative_to(source).as_posix() not in selected_parents:
+                    continue
                 if _skip_name(name, True):
                     continue
                 if _reparse(item):
@@ -200,6 +232,9 @@ class TaskWorkspace:
             dirnames[:] = retained
             for name in filenames:
                 item = current_path / name
+                relative = item.relative_to(source).as_posix()
+                if selected is not None and relative not in selected:
+                    continue
                 if _skip_name(name, False):
                     continue
                 if _reparse(item):
@@ -226,7 +261,6 @@ class TaskWorkspace:
                     continue
                 if _has_credential(text):
                     raise AgentWorkspaceError(f"Potential credential material was found in assigned file {item.relative_to(source)}; values were suppressed.")
-                relative = item.relative_to(source).as_posix()
                 _safe_relative(relative, allow_protected=True)
                 if _protected(relative):
                     # Keep AARAN's controls out of the agent's copy entirely.
@@ -238,6 +272,8 @@ class TaskWorkspace:
                 destination = target_root.joinpath(*PurePosixPath(relative).parts)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(content)
+        if selected is not None and baseline.keys() != selected:
+            raise AgentWorkspaceError("Every selected path must be an available supported text file.")
         return baseline
 
     @classmethod
