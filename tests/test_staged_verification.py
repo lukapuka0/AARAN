@@ -64,6 +64,18 @@ class StagedPatchVerificationTests(unittest.TestCase):
         self.assertEqual(self.verify()["outcome"], "failed")
         self.assertEqual(self.status(), "failed")
 
+    def test_empty_patch_is_a_durable_failed_candidate(self):
+        self.reader.return_value = b""
+        self.check.side_effect = None
+        self.check.return_value = True
+        receipt = self.verify()
+        self.assertEqual(receipt["outcome"], "failed")
+        self.assertEqual(receipt["patch_sha256"], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        self.check.assert_not_called()
+        self.assertEqual(self.new_verifier(self.new_manager()).status(self.task_id, "fixture-v1"), "failed")
+        self.reader.return_value = b"+ready\n"
+        self.assertEqual(self.status(), "stale")
+
     def test_read_denial_and_timeout_cannot_reuse_pass(self):
         for error, outcome in ((PermissionError("private"), "denied"),
                                (TimeoutError("private"), "timed_out")):

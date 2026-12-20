@@ -333,6 +333,34 @@ class DevelopmentCLITests(unittest.TestCase):
         self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
         self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
 
+    def test_empty_completed_candidate_requires_a_fresh_approved_correction(self):
+        generate = cli._ScriptedProvider.generate
+
+        def complete_without_tools_first(provider, model, request):
+            if request.task_type == "agent_tool_use" and provider.attempt == 1:
+                return cli.ModelResponse(json.dumps({
+                    "status": "completed",
+                    "summary": "Claimed both edits without any tool calls.",
+                }), model.provider_id, model.model_id)
+            return generate(provider, model, request)
+
+        with patch.object(cli._ScriptedProvider, "generate", complete_without_tools_first):
+            code, output, errors, prompt = self.invoke(
+                ["run", "Synchronize both fixture files", "--fixture-profile", "paired",
+                 "--run-dir", str(self.root)], "y" * 6,
+            )
+        self.assertEqual((code, errors, prompt.call_count), (0, "", 6))
+        initial, correction = re.findall(r"[Pp]lan ID: ([a-f0-9-]+)", output)
+        self.assertIn('"verification": "failed"', output)
+        self.assertIn('"ready_for_human_approval": true', output)
+        first = json.loads(self.invoke(["inspect", str(self.root), initial, "--json"])[1])
+        reopened = json.loads(self.invoke(["inspect", str(self.root), correction, "--json"])[1])
+        self.assertFalse(first["ready_for_human_approval"])
+        self.assertEqual(first["correction_plan_id"], correction)
+        self.assertTrue(reopened["ready_for_human_approval"])
+        self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
+        self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
+
     def test_paired_profile_denial_of_second_write_keeps_correction_unready(self):
         code, output, errors, prompt = self.invoke(
             ["run", "Synchronize both fixture files", "--fixture-profile", "paired",
