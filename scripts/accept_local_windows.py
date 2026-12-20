@@ -13,8 +13,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, "-B", "-m", "aaran.development_cli"]
 OBJECTIVE = (
-    "Change staged message.txt to ready and status.txt to checked. "
-    "Keep a final newline in both files."
+    "Change the text in the staging copy of message.txt from original to ready, "
+    "and status.txt from pending to checked. Preserve each final newline. "
+    "Use only the staging file tools; do not create or run a script."
 )
 
 
@@ -86,7 +87,7 @@ def accept(commit, model):
     print(f"Acceptance run directory: {run}", flush=True)
     print("Review each prompt. Only approve staging for the two fixture files.", flush=True)
     invoke(
-        [*CLI, "run", OBJECTIVE, "--fixture-profile", "paired", "--ollama-model", model,
+        [*CLI, "run", OBJECTIVE, "--fixture-profile", "paired", "--guided-fixture-plan", "--ollama-model", model,
          "--run-dir", str(run)],
         "Real local Ollama pilot", timeout=None, interactive=True,
     )
