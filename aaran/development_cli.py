@@ -214,7 +214,7 @@ def _history(root):
     return records
 
 
-def _compose(root, provider, model_name, profile=_SINGLE, *, local_repair=False):
+def _compose(root, provider, model_name, profile=_SINGLE, *, local_repair=False, guided_fixture_plan=False):
     source, staging, state = _layout(root)
     operation_permissions = PermissionManager(mode="assist")
     router = _router(provider, model_name, operation_permissions)
@@ -228,6 +228,7 @@ def _compose(root, provider, model_name, profile=_SINGLE, *, local_repair=False)
     planner = PlanningService(
         router, local_repair=local_repair,
         single_coding_task=True,
+        staged_text_changes=profile.changes if guided_fixture_plan else (),
     )
     coordinator = PlanCoordinator(orchestrator, planner)
 
@@ -318,6 +319,8 @@ def main(argv=None):
     run = sub.add_parser("run", help="plan, stage, verify, and review a synthetic change")
     run.add_argument("objective")
     run.add_argument("--fixture-profile", choices=sorted(_PROFILES), default="message")
+    run.add_argument("--guided-fixture-plan", action="store_true",
+                     help="require an exact structured staging plan for the acceptance fixture")
     run.add_argument("--run-dir", type=Path, help="a directory that does not yet exist")
     run.add_argument("--ollama-model", metavar="INSTALLED_TAG",
                      help="opt in to a model already installed in the local Ollama service")
@@ -332,6 +335,9 @@ def main(argv=None):
     recover = sub.add_parser("recover", help="mark interrupted tasks paused; never rerun them")
     recover.add_argument("run_dir", type=Path)
     args = parser.parse_args(argv)
+    if (args.command == "run" and args.guided_fixture_plan
+            and (args.ollama_model is None or args.fixture_profile != "paired")):
+        run.error("--guided-fixture-plan requires the paired fixture and a local Ollama model")
     orchestrator = None
     try:
         if args.command == "preflight":
@@ -367,6 +373,7 @@ def main(argv=None):
         workflow, orchestrator = _compose(
             root, provider, model, profile,
             local_repair=args.command == "run" and args.ollama_model is not None,
+            guided_fixture_plan=args.command == "run" and args.guided_fixture_plan,
         )
         if args.command == "inspect":
             _present(workflow, args.plan_id, profile, json_only=args.json)
@@ -382,6 +389,8 @@ def main(argv=None):
     except StructuredResponseError as error:
         print(f"Development pilot stopped [{error.stage}: {error.category}; responses={error.attempts}]. "
               "No changes were applied.", file=sys.stderr)
+        if error.reasons:
+            print("Response rejection codes: " + ", ".join(error.reasons), file=sys.stderr)
         return 2
     except _PilotStageError as error:
         print(f"Development pilot stopped [{error}]. No changes were applied.", file=sys.stderr)

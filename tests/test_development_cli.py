@@ -133,7 +133,7 @@ class DevelopmentCLITests(unittest.TestCase):
 
     def test_ollama_transport_reuses_the_workflow_without_a_live_call(self):
         provider_fixture = cli._ScriptedProvider(cli._PAIRED)
-        provider_fixture.attempt = 1  # Script a passing first candidate for this transport test.
+        provider_fixture.attempt = 2  # We supply the plan directly; stage a passing candidate.
         transport = Mock()
         transport.list.return_value = {"models": [{"model": "fixture-tag"}]}
 
@@ -157,7 +157,9 @@ class DevelopmentCLITests(unittest.TestCase):
                 return {"message": {"content": "private invalid final"}}
             if phase == "planning" and first_bad:
                 first_bad = False
-                return {"message": {"content": '{status: "ready"}', "thinking": "private reasoning"}}
+                return {"message": {"content": json.dumps({"objective": "Update files", "tasks": [{
+                    "task_id": "wrong", "description": "Develop and execute a script to replace staged with ready."
+                }]}), "thinking": "private reasoning"}}
             if phase in ("planning", "review"):
                 self.assertIsInstance(kwargs["format"], dict)
                 self.assertIn("num_predict", kwargs["options"])
@@ -165,6 +167,12 @@ class DevelopmentCLITests(unittest.TestCase):
                 self.assertEqual(kwargs["format"], "json")
             self.assertNotIn("private reasoning", str(messages))
             self.assertNotIn('{status:', str(messages))
+            if phase == "planning":
+                self.assertNotIn("execute a script to replace", str(messages))
+                edits = json.loads(messages[-1]["content"])["authorised_edits"]
+                self.assertEqual(edits, [{"path": "message.txt", "before": "original\n", "after": "ready\n"},
+                                         {"path": "status.txt", "before": "pending\n", "after": "checked\n"}])
+                return {"message": {"content": json.dumps({"task_id": "guided_stage", "edits": edits})}}
             response = provider_fixture.generate(
                 SimpleNamespace(provider_id="pilot", model_id="pilot"),
                 SimpleNamespace(task_type=phase, messages=messages),
@@ -183,7 +191,7 @@ class DevelopmentCLITests(unittest.TestCase):
         ):
             code, output, errors, _ = self.invoke(
                 ["run", "Make the staged message ready", "--run-dir", str(self.root),
-                 "--fixture-profile", "paired", "--ollama-model", "fixture-tag"], "yyyy",
+                 "--fixture-profile", "paired", "--guided-fixture-plan", "--ollama-model", "fixture-tag"], "yyyy",
             )
         self.assertEqual((code, errors), (0, ""))
         client.assert_called_once_with(
@@ -217,6 +225,34 @@ class DevelopmentCLITests(unittest.TestCase):
         self.assertEqual(json.loads(self.invoke(["history", str(self.root)])[1]), [])
         self.assertFalse((self.root / "agent-workspaces").exists())
         self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
+
+    def test_guided_plan_rejects_incorrect_baseline_and_reports_safe_codes(self):
+        client = Mock()
+        client.list.return_value = {"models": [{"model": "fixture:9b"}]}
+        first = {"task_id": "guided", "edits": [
+            {"path": "message.txt", "before": "staged\n", "after": "ready\n"},
+            {"path": "status.txt", "before": "pending\n", "after": "checked\n"},
+        ]}
+        client.chat.side_effect = [
+            {"message": {"content": json.dumps(first)}},
+            {"message": {"content": json.dumps({**first, "commands": ["do not repeat this"]})}},
+        ]
+        with patch.dict(sys.modules, {"ollama": SimpleNamespace(Client=Mock(return_value=client))}), patch.dict(
+            "os.environ", {"OLLAMA_API_KEY": ""}
+        ), patch.object(cli, "_require_offline_server"), patch.object(
+            cli, "_ollama_metadata", return_value={"models": [{"model": "fixture:9b"}]}
+        ):
+            code, output, errors, prompt = self.invoke(
+                ["run", "Update files", "--fixture-profile", "paired", "--guided-fixture-plan",
+                 "--run-dir", str(self.root), "--ollama-model", "fixture:9b"]
+            )
+        self.assertEqual((code, prompt.call_count), (2, 0))
+        self.assertNotIn("Plan ID:", output)
+        self.assertIn("planning: invalid_contract; responses=2", errors)
+        self.assertIn("staged_edits_do_not_match_fixture, staged_edit_plan_fields_invalid", errors)
+        self.assertNotIn("do not repeat this", errors)
+        self.assertEqual(json.loads(self.invoke(["history", str(self.root)])[1]), [])
+        self.assertFalse((self.root / "agent-workspaces").exists())
 
     def test_reasoning_is_not_used_as_final_json(self):
         client = Mock()

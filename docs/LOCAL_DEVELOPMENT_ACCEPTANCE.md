@@ -173,3 +173,11 @@ turn is text-only: it requests a structured summary of recorded results,
 does not grant tools, and fails if the model requests an action. It does
 not repeat writes or dispatch, override a failed/denied operation, or
 change the exact-patch review requirement.
+### Guided plan for the paired local runner
+
+The runner requests a structured staging-only proposal: one task ID and the
+exact two file edits, including their known starting text and final newlines.
+A plan with a wrong starting value or additional actions is rejected before
+any permission prompt. The model still generates the plan and performs the
+staged edits after approval. Rejections report a fixed code for each attempt,
+not the model response. A live pass still requires verified reopen.
