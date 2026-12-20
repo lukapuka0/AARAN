@@ -138,9 +138,10 @@ class DevelopmentCLITests(unittest.TestCase):
         transport.list.return_value = {"models": [{"model": "fixture-tag"}]}
 
         first_bad = True
+        first_tool = True
 
         def chat(**kwargs):
-            nonlocal first_bad
+            nonlocal first_bad, first_tool
             messages = kwargs["messages"]
             system = messages[0].get("content", "")
             phase = ("agent_tool_use" if kwargs["tools"] else "review"
@@ -163,6 +164,14 @@ class DevelopmentCLITests(unittest.TestCase):
                 self.assertEqual(edits, [{"path": "message.txt", "before": "original\n", "after": "ready\n"},
                                          {"path": "status.txt", "before": "pending\n", "after": "checked\n"}])
                 return {"message": {"content": json.dumps({"task_id": "guided_stage", "edits": edits})}}
+            if phase == "agent_tool_use" and first_tool:
+                first_tool = False
+                self.assertEqual(json.loads(messages[1]["content"])["approved_write_content"],
+                                 {"message.txt": "ready\n", "status.txt": "checked\n"})
+                return {"message": {"content": "", "tool_calls": [{
+                    "function": {"name": "write_file",
+                                 "arguments": {"path": "message.txt", "content": "ready\\n"}},
+                }]}}
             response = provider_fixture.generate(
                 SimpleNamespace(provider_id="pilot", model_id="pilot"),
                 SimpleNamespace(task_type=phase, messages=messages),
@@ -187,8 +196,8 @@ class DevelopmentCLITests(unittest.TestCase):
         client.assert_called_once_with(
             host="http://127.0.0.1:11434", timeout=60.0, trust_env=False, follow_redirects=False,
         )
-        self.assertEqual(offline.call_count, 6)
-        self.assertEqual(transport.chat.call_count, 5)
+        self.assertEqual(offline.call_count, 7)
+        self.assertEqual(transport.chat.call_count, 6)
         self.assertIn('"ready_for_human_approval": true', output)
         self.assertIn("+++ b/status.txt", output)
         self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
