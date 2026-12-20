@@ -154,7 +154,7 @@ class DevelopmentCLITests(unittest.TestCase):
                 self.assertIsInstance(kwargs["format"], dict)
                 self.assertIn("num_predict", kwargs["options"])
             else:
-                self.assertEqual(kwargs["format"], "json")
+                self.assertEqual(kwargs["format"], "")
             self.assertNotIn("private reasoning", str(messages))
             self.assertNotIn('{status:', str(messages))
             if phase == "planning":
