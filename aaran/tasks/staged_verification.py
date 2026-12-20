@@ -40,7 +40,8 @@ class StagedPatchVerifier:
         try:
             data = self._read_candidate(task_id, agent_id, dispatch_id)
             digest = sha256(data).hexdigest()
-            passed = check(data)
+            # An existing empty artifact is evidence of a failed change, not an I/O error.
+            passed = bool(data) and check(data)
             if type(passed) is not bool:
                 raise TypeError("Static checks must return a boolean.")
             outcome = "passed" if passed else "failed"
@@ -78,6 +79,8 @@ class StagedPatchVerifier:
             if expected_receipt is not None and expected_receipt != saved:
                 return "stale"
             data = self._read_candidate(task_id, agent_id, dispatch_id)
+            if outcome == "passed" and not data:
+                return "stale"
             # Fail closed if the trusted task store changed during the reread.
             latest = self._manager.load_managed_task(task_id)
             if latest is None or latest.revision != task.revision:
@@ -110,6 +113,6 @@ class StagedPatchVerifier:
 
     def _read_candidate(self, task_id, agent_id, dispatch_id):
         data = self._read_patch(task_id, agent_id, dispatch_id)
-        if not isinstance(data, bytes) or not 0 < len(data) <= self.MAX_PATCH_BYTES:
-            raise StagedVerificationError("Candidate must be a non-empty, bounded byte snapshot.")
+        if not isinstance(data, bytes) or len(data) > self.MAX_PATCH_BYTES:
+            raise StagedVerificationError("Candidate must be a bounded byte snapshot.")
         return data

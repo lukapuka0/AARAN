@@ -70,7 +70,7 @@ def _safe_relative(relative, allow_protected=False):
     if any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in relative):
         raise AgentWorkspaceError("Control characters are not allowed in workspace paths.")
     path = PurePosixPath(relative)
-    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+    if not path.parts or path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
         raise AgentWorkspaceError("Absolute and traversal paths are not allowed.")
     for part in path.parts:
         device_name = part.split(".", 1)[0].rstrip(" .").upper()
@@ -307,7 +307,7 @@ class TaskWorkspace:
         return resolved
 
     def list_files(self, relative=""):
-        if relative == "":
+        if relative in ("", ".", "./"):
             directory = self.root
             try:
                 approved = self._authorize_path(directory, self.root, "list")

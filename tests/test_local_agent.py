@@ -146,6 +146,30 @@ class LocalAgentTests(unittest.TestCase):
         self.assertFalse((self.root / "outside.txt").exists())
         self.assertFalse((self.source / "security.py").read_text(encoding="utf-8") == "blocked")
 
+    def test_root_listing_aliases_keep_permission_and_file_path_checks(self):
+        workspace = TaskWorkspace.create_or_open(
+            "root-list", self.source, self.workspaces, PermissionManager(mode="assist")
+        )
+        events = []
+        workspace.on_permission_event = lambda kind, payload: events.append((kind, payload))
+        for alias in ("", ".", "./"):
+            with self.subTest(alias=alias):
+                events.clear()
+                self.assertEqual(workspace.list_files(alias), ["readme.txt"])
+                requests = [payload for kind, payload in events if kind == "permission_request"]
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["operation_type"], "list")
+                self.assertEqual(Path(requests[0]["target_path"]), workspace.root)
+        for relative in (".", "./", "././", "../", "/"):
+            with self.subTest(relative=relative):
+                with self.assertRaises(AgentWorkspaceError):
+                    workspace.read_file(relative)
+                with self.assertRaises(AgentWorkspaceError):
+                    workspace.write_file(relative, "blocked")
+        with patch.object(workspace.permissions, "authorize_task_path", return_value=False):
+            with self.assertRaises(PermissionError):
+                workspace.list_files(".")
+
     def test_listing_relative_directory_requests_permission_once(self):
         permissions = PermissionManager(mode="assist")
         workspace = TaskWorkspace.create_or_open(
@@ -162,6 +186,28 @@ class LocalAgentTests(unittest.TestCase):
         ]
         self.assertEqual(len(listing_requests), 1)
         self.assertEqual(prompt.call_count, 0)
+
+    def test_guided_write_rejects_incorrect_bytes_and_paths_before_permission(self):
+        permissions = PermissionManager(mode="assist")
+        router = FakeLocalRouter([
+            tool("write_file", {"path": "readme.txt", "content": "ready\\n"}),
+            tool("write_file", {"path": "other.txt", "content": "ready\n"}),
+            tool("write_file", {"path": "readme.txt", "content": "ready\n"}),
+            final(),
+        ])
+        original = (self.source / "readme.txt").read_bytes()
+        agent = LocalModelAgent(router, permissions, self.source, self.workspaces,
+                                allowed_writes={"readme.txt": "ready\n"})
+        with patch("builtins.input", return_value="y") as prompt:
+            result = agent.submit_task(AgentTaskRequest("Update staged readme", task_id="guided-write"))
+        self.assertEqual(prompt.call_count, 1)
+        self.assertIn("readme.txt", prompt.call_args.args[0])
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.metadata["changed_files"], ["readme.txt"])
+        self.assertEqual((Path(result.metadata["workspace"]) / "readme.txt").read_bytes(), b"ready\n")
+        self.assertFalse((Path(result.metadata["workspace"]) / "other.txt").exists())
+        self.assertEqual((self.source / "readme.txt").read_bytes(), original)
+        self.assertEqual(sum(item.get("reason", "").startswith("Write") for item in result.evidence), 2)
 
     def test_permission_denial_is_reported_and_does_not_write_staging_file(self):
         agent, _ = self.make_agent(

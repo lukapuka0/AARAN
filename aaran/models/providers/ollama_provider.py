@@ -66,7 +66,8 @@ class OllamaProvider(ModelProvider):
     def generate(self, model_spec, request):
         started = time.monotonic()
         try:
-            # Schema applies to final text on plan/review requests, never tool calls.
+            # Native tool syntax must be available on tool turns. JSON grammar
+            # constrains final text and can prevent a model from emitting native calls.
             if request.tools and request.response_schema is not None:
                 raise ModelProviderError(self.provider_id, "Structured schemas are not supported on tool turns.")
             response = self.client.chat(
@@ -75,7 +76,7 @@ class OllamaProvider(ModelProvider):
                 tools=request.tools or None,
                 think=False,
                 format=(request.response_schema if request.response_schema is not None
-                        else "json" if request.json_mode else ""),
+                        else "json" if request.json_mode and not request.tools else ""),
                 **({"options": {"num_predict": request.max_output_tokens}}
                    if request.response_schema is not None else {}),
             )

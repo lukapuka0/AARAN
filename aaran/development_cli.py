@@ -219,7 +219,10 @@ def _compose(root, provider, model_name, profile=_SINGLE, *, local_repair=False,
     operation_permissions = PermissionManager(mode="assist")
     router = _router(provider, model_name, operation_permissions)
     manager = _state_manager(state)
-    agent = LocalModelAgent(router, operation_permissions, source, staging)
+    agent = LocalModelAgent(
+        router, operation_permissions, source, staging,
+        allowed_writes={path: after for path, _, after in profile.changes} if guided_fixture_plan else None,
+    )
     agents = AgentAdapterRegistry()
     agents.register(agent.agent_id, lambda: agent)
     orchestrator = AgentTaskOrchestrator(manager, agents, operation_permissions, max_workers=1)

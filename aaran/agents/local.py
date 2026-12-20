@@ -105,13 +105,14 @@ class LocalModelAgent(AgentAdapter):
     max_tool_calls_per_turn = 8
     max_context_bytes = 256_000
 
-    def __init__(self, model_router, permissions, source_workspace, workspace_parent=None):
+    def __init__(self, model_router, permissions, source_workspace, workspace_parent=None, *, allowed_writes=None):
         if model_router is None or permissions is None:
             raise ValueError("LocalModelAgent requires AARAN's ModelRouter and PermissionManager.")
         self.model_router = model_router
         self.permissions = permissions
         self.source_workspace = source_workspace
         self.workspace_parent = workspace_parent
+        self._allowed_writes = None if allowed_writes is None else dict(allowed_writes)
         self._active = {}
         self._results = {}
         self._artifacts = {}
@@ -180,17 +181,24 @@ class LocalModelAgent(AgentAdapter):
             self._progress(on_progress, task_id, "workspace_ready", {"file_count": len(workspace.baseline)})
             context = dict(request.context)
             self._validate_context(context)
+            assignment = {
+                "task_id": task_id,
+                "goal": request.goal,
+                "context": context,
+                "assigned_workspace": "isolated staging copy; use relative file paths only",
+            }
+            system = _SYSTEM_PROMPT
+            if self._allowed_writes is not None:
+                assignment["approved_write_content"] = self._allowed_writes
+                system += (
+                    "\nUse only the approved_write_content paths and their exact decoded text values. "
+                    "A required newline is the line feed character U+000A. "
+                    "Encode it with a single JSON newline escape; do not double the backslash. "
+                    "Read back each changed file to confirm the exact text."
+                )
             messages = [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": json.dumps({
-                        "task_id": task_id,
-                        "goal": request.goal,
-                        "context": context,
-                        "assigned_workspace": "isolated staging copy; use relative file paths only",
-                    }, ensure_ascii=False),
-                },
+                {"role": "system", "content": system},
+                {"role": "user", "content": json.dumps(assignment, ensure_ascii=False)},
             ]
             operations = []
             needs_approval = []
@@ -571,6 +579,15 @@ class LocalModelAgent(AgentAdapter):
             if name == "write_file":
                 if set(arguments) != {"path", "content"}:
                     raise AgentWorkspaceError("write_file requires a relative path and text content.")
+                if self._allowed_writes is not None:
+                    path = arguments["path"]
+                    if not isinstance(path, str) or path not in self._allowed_writes:
+                        raise AgentWorkspaceError("Write path is outside the approved text-change profile.")
+                    if arguments["content"] != self._allowed_writes[path]:
+                        raise AgentWorkspaceError(
+                            "Write content must match the approved decoded text exactly. "
+                            "For a newline use actual LF (U+000A), not a literal backslash followed by n."
+                        )
                 result = workspace.write_file(arguments["path"], arguments["content"])
                 request_id = workspace.consume_permission_request_id()
                 return result, "file_written", {"path": arguments["path"], "bytes_written": result["bytes_written"], "request_id": request_id}

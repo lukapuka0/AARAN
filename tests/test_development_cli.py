@@ -138,9 +138,10 @@ class DevelopmentCLITests(unittest.TestCase):
         transport.list.return_value = {"models": [{"model": "fixture-tag"}]}
 
         first_bad = True
+        first_tool = True
 
         def chat(**kwargs):
-            nonlocal first_bad
+            nonlocal first_bad, first_tool
             messages = kwargs["messages"]
             system = messages[0].get("content", "")
             phase = ("agent_tool_use" if kwargs["tools"] else "review"
@@ -154,7 +155,7 @@ class DevelopmentCLITests(unittest.TestCase):
                 self.assertIsInstance(kwargs["format"], dict)
                 self.assertIn("num_predict", kwargs["options"])
             else:
-                self.assertEqual(kwargs["format"], "json")
+                self.assertEqual(kwargs["format"], "")
             self.assertNotIn("private reasoning", str(messages))
             self.assertNotIn('{status:', str(messages))
             if phase == "planning":
@@ -163,6 +164,14 @@ class DevelopmentCLITests(unittest.TestCase):
                 self.assertEqual(edits, [{"path": "message.txt", "before": "original\n", "after": "ready\n"},
                                          {"path": "status.txt", "before": "pending\n", "after": "checked\n"}])
                 return {"message": {"content": json.dumps({"task_id": "guided_stage", "edits": edits})}}
+            if phase == "agent_tool_use" and first_tool:
+                first_tool = False
+                self.assertEqual(json.loads(messages[1]["content"])["approved_write_content"],
+                                 {"message.txt": "ready\n", "status.txt": "checked\n"})
+                return {"message": {"content": "", "tool_calls": [{
+                    "function": {"name": "write_file",
+                                 "arguments": {"path": "message.txt", "content": "ready\\n"}},
+                }]}}
             response = provider_fixture.generate(
                 SimpleNamespace(provider_id="pilot", model_id="pilot"),
                 SimpleNamespace(task_type=phase, messages=messages),
@@ -187,8 +196,8 @@ class DevelopmentCLITests(unittest.TestCase):
         client.assert_called_once_with(
             host="http://127.0.0.1:11434", timeout=60.0, trust_env=False, follow_redirects=False,
         )
-        self.assertEqual(offline.call_count, 6)
-        self.assertEqual(transport.chat.call_count, 5)
+        self.assertEqual(offline.call_count, 7)
+        self.assertEqual(transport.chat.call_count, 6)
         self.assertIn('"ready_for_human_approval": true', output)
         self.assertIn("+++ b/status.txt", output)
         self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
@@ -330,6 +339,34 @@ class DevelopmentCLITests(unittest.TestCase):
         self.assertIn('"ready_for_human_approval": true', reopened)
         self.assertIn("+++ b/message.txt", reopened)
         self.assertIn("+++ b/status.txt", reopened)
+        self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
+        self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
+
+    def test_empty_completed_candidate_requires_a_fresh_approved_correction(self):
+        generate = cli._ScriptedProvider.generate
+
+        def complete_without_tools_first(provider, model, request):
+            if request.task_type == "agent_tool_use" and provider.attempt == 1:
+                return cli.ModelResponse(json.dumps({
+                    "status": "completed",
+                    "summary": "Claimed both edits without any tool calls.",
+                }), model.provider_id, model.model_id)
+            return generate(provider, model, request)
+
+        with patch.object(cli._ScriptedProvider, "generate", complete_without_tools_first):
+            code, output, errors, prompt = self.invoke(
+                ["run", "Synchronize both fixture files", "--fixture-profile", "paired",
+                 "--run-dir", str(self.root)], "y" * 6,
+            )
+        self.assertEqual((code, errors, prompt.call_count), (0, "", 6))
+        initial, correction = re.findall(r"[Pp]lan ID: ([a-f0-9-]+)", output)
+        self.assertIn('"verification": "failed"', output)
+        self.assertIn('"ready_for_human_approval": true', output)
+        first = json.loads(self.invoke(["inspect", str(self.root), initial, "--json"])[1])
+        reopened = json.loads(self.invoke(["inspect", str(self.root), correction, "--json"])[1])
+        self.assertFalse(first["ready_for_human_approval"])
+        self.assertEqual(first["correction_plan_id"], correction)
+        self.assertTrue(reopened["ready_for_human_approval"])
         self.assertEqual((self.root / "project" / "message.txt").read_bytes(), b"original\n")
         self.assertEqual((self.root / "project" / "status.txt").read_bytes(), b"pending\n")
 

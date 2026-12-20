@@ -179,7 +179,12 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(response.tool_calls[0].arguments, {"filename": "a.txt"})
         self.assertEqual(response.raw_message, message)
         self.assertEqual(response.usage.input_tokens, 9)
+        self.assertEqual(client.chat.call_args.kwargs["format"], "")
+        self.assertEqual(client.chat.call_args.kwargs["tools"], request.tools)
+
+        provider.generate(spec, ModelRequest(request.messages, json_mode=True))
         self.assertEqual(client.chat.call_args.kwargs["format"], "json")
+        self.assertIsNone(client.chat.call_args.kwargs["tools"])
 
     def test_ollama_rejects_malformed_response_structures_without_echoing_content(self):
         from types import SimpleNamespace
