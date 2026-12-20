@@ -656,7 +656,8 @@ class LocalAgentTests(unittest.TestCase):
             )
         self.assertEqual(selected.baseline, {"readme.txt": (self.source / "readme.txt").read_bytes(),
                                              "docs/guide.txt": b"guide"})
-        self.assertEqual({call.args[0].relative_to(self.source).as_posix() for call in authorize.call_args_list},
+        self.assertTrue(all(call.args[1] == self.source.resolve() for call in authorize.call_args_list))
+        self.assertEqual({call.args[0].relative_to(call.args[1]).as_posix() for call in authorize.call_args_list},
                          {"readme.txt", "docs/guide.txt"})
         self.assertTrue(all(call.args[2] == "read" for call in authorize.call_args_list))
         self.assertFalse((selected.root / "unrelated.txt").exists())
